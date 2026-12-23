@@ -7,6 +7,7 @@
 #include <esp_sdr/esp_sdr_probe.h>
 
 #include "probe.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "sdr_os.h"
 #include "ui.h"
@@ -360,6 +361,17 @@ static void trigbits(uint32_t source, int tries)
 	}
 }
 
+/* The quietest of 400 x 51 us at the tuned frequency. */
+static float quiet_power(void)
+{
+	float quiet = 1e9f;
+	for (int k = 0; k < 400; k++) {
+		const float p = probe_power(4095);
+		if (p > 0 && p < quiet) quiet = p;
+	}
+	return quiet;
+}
+
 /* Bursts at the tuned frequency until a key or @p seconds: when, how long, how strong. The capture starts at hardware
  * trigger 1 and lasts 1 ms; a burst still on at its end shows as > and is counted apart; the radio is deaf while each capture is worked on. */
 static void bursts(int seconds, float over_db)
@@ -368,13 +380,9 @@ static void bursts(int seconds, float over_db)
 	static const int edge[] = {20, 50, 100, 200, 500};
 	struct esp_sdr_rx_burst b;
 	int hist[7] = {0}, n = 0, weak = 0;
-	float quiet = 1e9f;
+	const float quiet = quiet_power();
 	int64_t deaf = 0;
 
-	for (int k = 0; k < 400; k++) {	/* the quietest of 400 x 51 us is the floor */
-		const float p = probe_power(4095);
-		if (p > 0 && p < quiet) quiet = p;
-	}
 	const float limit = quiet * powf(10, over_db / 10);
 	P("bursts: %lu MHz, floor %.1f dB, counting %.0f dB over it; any key stops\n", (unsigned long)esp_sdr_get_freq(),
 	  (double)(10 * log10f(quiet)), (double)over_db);
@@ -444,6 +452,174 @@ static void notch(int step)
 	*reg = was;
 	P("notch step %d (%.2f MHz): tone %.2f off, %.2f on; register was %08lx\n", step, step * 80.0 / 8192, (double)(amp[0] / 200),
 	  (double)(amp[1] / 200), (unsigned long)was);
+}
+
+/* Bluetooth LE adverts in a 16 MS/s capture, on the channel 3 MHz above the tuned point (tune 2399, 2423 or 2477).
+ * Returns how many pass their CRC; @p seen counts address matches, @p at is the sample where the first good one starts.
+ * @p d is scratch for count floats. Nothing of the packet is kept. */
+static int ble_find(const struct esp_sdr_rx_burst *b, uint32_t ch, float *d, int *seen, int *at)
+{
+	enum { sps = 16, box = 12 };
+	static const uint32_t aa = 0x8e89bed6;	/* sent low bit first */
+	const int n = (int)b->count - box;
+	float zr[16], zi[16], lr = 0, li = 0, mi = 0, mq = 0;
+	int good = 0;
+
+	for (int k = 0; k < 16; k++) zr[k] = cosf(2 * (float)M_PI * 3 * k / 16), zi[k] = -sinf(2 * (float)M_PI * 3 * k / 16);
+	for (size_t j = 0; j < b->count; j++) mi += esp_sdr_rx_i(b->words[j]), mq += esp_sdr_rx_q(b->words[j]);
+	mi /= b->count; mq /= b->count;
+	for (int j = 0; j < n; j++) {	/* shift the channel to 0, smooth, take the phase step's sign and size */
+		float r = 0, i = 0;
+		for (int k = j; k < j + box; k++) {
+			const float x = esp_sdr_rx_i(b->words[k]) - mi, y = esp_sdr_rx_q(b->words[k]) - mq;
+			r += x * zr[k & 15] - y * zi[k & 15]; i += x * zi[k & 15] + y * zr[k & 15];
+		}
+		d[j] = (i * lr - r * li) / (r * r + i * i + lr * lr + li * li + 1e-6f);
+		lr = r; li = i;
+	}
+	for (int s = 0; s + 80 * sps < n; s++) {	/* the last 24 address bits, as the trigger may cut into the first */
+		float mean = 0;
+		int k;
+		for (k = 0; k < 24; k++) mean += d[s + k * sps];
+		mean /= 24;
+		for (k = 0; k < 24 && (d[s + k * sps] > mean) == (aa >> (8 + k) & 1); k++) {
+		}
+		if (k < 24) continue;
+		(*seen)++;
+		uint8_t lfsr = 2, len = 0;
+		for (int i = 0; i < 6; i++) if (ch >> i & 1) lfsr |= (uint8_t)(0x80 >> i);
+		uint32_t crc = 0xaaaaaa, got = 0;
+		int bits = 40;	/* header 16 + CRC 24, plus the payload once its length is known */
+		for (int i = 0; i < bits && s + (24 + i) * sps < n; i++) {
+			uint32_t v = d[s + (24 + i) * sps] > mean;
+			if (lfsr & 0x80) lfsr ^= 0x11, v ^= 1;
+			lfsr = (uint8_t)(lfsr << 1);
+			if (i >= 8 && i < 16) len |= (uint8_t)(v << (i - 8));
+			if (i == 15) {
+				if (len < 6 || len > 37) break;
+				bits += len * 8;
+			}
+			if (i < bits - 24) crc = (crc ^ v) & 1 ? crc >> 1 ^ 0xda6000 : crc >> 1;
+			else got |= v << (i - (bits - 24));
+			if (i == bits - 1 && got == crc) {
+				if (good++ == 0) *at = s - 16 * sps;	/* start of the preamble */
+				s += bits * sps;
+			}
+		}
+	}
+	return good;
+}
+
+/* What kind of signal fires trigger @p source (0: software, the control)? Each capture is sorted by the start of its burst:
+ * 11b repeats its chip pattern every 1 us, OFDM its cyclic prefix after 3.2 us, Bluetooth adverts pass a CRC. */
+static void kinds(uint32_t source, int tries)
+{
+	enum { count = 16380, skip = 64, symbols = 6 };
+	struct esp_sdr_rx_burst b;
+	const uint32_t mhz = (uint32_t)esp_sdr_get_freq() + 3;
+	const uint32_t ch = mhz == 2402 ? 37 : mhz == 2426 ? 38 : mhz == 2480 ? 39 : 0;
+	float *d = ch ? heap_caps_malloc(count * sizeof(float), MALLOC_CAP_SPIRAM) : NULL;
+	int fired = 0, dsss = 0, ofdm = 0, other = 0, ble = 0, seen = 0, early = 0, weak = 0;
+	float at_us = 0;
+	const float limit = 10 * quiet_power();	/* 10 dB over the floor; use a fixed gain */
+
+	if (ch && !d) { P("kinds: no memory\n"); return; }
+	for (int t = 0; t < tries; t++) {
+		uint32_t us, pos;
+		const int rc = source ? esp_sdr_probe_trig(IQ_LANES, source, 0, false, count, 20000, &b, &us, &pos)
+				      : esp_sdr_probe_tap(IQ_LANES, ESP_SDR_RATE_16MSPS, count, &b);
+		if (rc == -ETIMEDOUT) continue;
+		if (rc != 0) { P("kinds: rc %d\n", rc); break; }
+		fired++;
+		float mi = 0, mq = 0, pw = 0;
+		for (int j = skip; j < skip + 512; j++) {
+			const float x = esp_sdr_rx_i(b.words[j]), y = esp_sdr_rx_q(b.words[j]);
+			mi += x / 512; mq += y / 512; pw += (x * x + y * y) / 512;
+		}
+		pw -= mi * mi + mq * mq;
+		#define I(j) (esp_sdr_rx_i(b.words[j]) - mi)
+		#define Q(j) (esp_sdr_rx_q(b.words[j]) - mq)
+		float best11 = 0, bestcp = 0;
+		for (int ph = 0; ph < 16; ph++) {
+			float m = 0, e = 0;
+			for (int y = 0; y < 4 * symbols; y++) {
+				float r = 0, i = 0;
+				for (int j = skip + ph + y * 16; j < skip + ph + y * 16 + 16; j++) {
+					r += I(j) * I(j + 16) + Q(j) * Q(j + 16); i += Q(j) * I(j + 16) - I(j) * Q(j + 16);
+					e += I(j) * I(j) + Q(j) * Q(j);
+				}
+				m += hypotf(r, i);
+			}
+			if (m / (e + 1) > best11) best11 = m / (e + 1);
+		}
+		for (int ph = 0; ph < 64; ph += 2) {
+			float r = 0, i = 0, e = 0;
+			for (int y = 0; y < symbols; y++)
+				for (int j = skip + ph + y * 64; j < skip + ph + y * 64 + 10; j++) {
+					r += I(j) * I(j + 51) + Q(j) * Q(j + 51); i += Q(j) * I(j + 51) - I(j) * Q(j + 51);
+					e += (I(j) * I(j) + Q(j) * Q(j) + I(j + 51) * I(j + 51) + Q(j + 51) * Q(j + 51)) / 2;
+				}
+			if (hypotf(r, i) / (e + 1) > bestcp) bestcp = hypotf(r, i) / (e + 1);
+		}
+		#undef I
+		#undef Q
+		int at = 0;
+		const int good = ch ? ble_find(&b, ch, d, &seen, &at) : 0;
+		if (good > 0) {
+			ble++;
+			if (at < 40 * 16) early++, at_us += (float)at / 16;
+		}
+		if (good > 0 && at < 40 * 16) continue;	/* the burst that fired it is the advert */
+		if (pw < limit) weak++;
+		else if (best11 > .7f) dsss++;
+		else if (bestcp > .6f) ofdm++;
+		else other++;
+	}
+	P("kinds: source %lu at %lu MHz: fired %d of %d; 11b %d, OFDM %d, neither %d, weak %d", (unsigned long)source, (unsigned long)mhz - 3, fired,
+	  tries, dsss, ofdm, other, weak);
+	if (ch) P("; Bluetooth ch %lu: %d captures with a good CRC, %d of them at the start (mean %.1f us), %d address matches", (unsigned long)ch,
+		  ble, early, (double)(early ? at_us / early : 0), seen);
+	P("\n");
+	free(d);
+}
+
+/* How long after a burst's power rises does trigger @p source fire? Ring captures, 1 us slices, fixed gain needed. A rise is
+ * 10 dB over the floor after 8 us of quiet; the latest one before the trigger counts. */
+static void lag(uint32_t source, int tries)
+{
+	enum { count = 4096, len = 16, slices = count / len };
+	static const int edge[] = {2, 4, 8, 12, 16, 24, 32, 64, 128};
+	const float limit = 10 * quiet_power();
+	int hist[10] = {0}, used = 0, none = 0;
+
+	for (int t = 0; t < tries; t++) {
+		struct esp_sdr_rx_burst b;
+		uint32_t us, pos;
+		if (esp_sdr_probe_trig(IQ_LANES, source, 0, true, count, 20000, &b, &us, &pos) != 0 || us < 300) continue;
+		used++;
+		int rise = -1, quiet = 0;
+		for (int s = 0; s < slices; s++) {	/* oldest first */
+			float si = 0, sq = 0, p = 0;
+			for (int j = 0; j < len; j++) {
+				const uint32_t v = b.words[(pos + (uint32_t)(s * len + j)) & (count - 1)];
+				const float x = esp_sdr_rx_i(v), y = esp_sdr_rx_q(v);
+				si += x; sq += y; p += x * x + y * y;
+			}
+			p = p / len - (si * si + sq * sq) / (len * len);
+			if (p < limit) quiet++;
+			else {
+				if (quiet >= 8) rise = s;
+				quiet = 0;
+			}
+		}
+		if (rise < 0 || quiet >= 8) { none++; continue; }
+		int h = 0;
+		while (h < 9 && slices - rise >= edge[h]) h++;
+		hist[h]++;
+	}
+	P("lag: source %lu, %d used, %d with no burst on; us since the rise: <2 %d, <4 %d, <8 %d, <12 %d, <16 %d, <24 %d, <32 %d, <64 %d, "
+	  "<128 %d, more %d\n", (unsigned long)source, used, none, hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6], hist[7],
+	  hist[8], hist[9]);
 }
 
 /* Which events fire hardware trigger @p source, and the mean power around them in 32 slices of 8 us, oldest first.
@@ -591,6 +767,8 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "fall")) waterfall(n > 1 && !strcmp(w[1], "cells"));
 	else if (!strcmp(w[0], "trig") && n == 5) trig((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]) != 0, atoi(w[4]));
 	else if (!strcmp(w[0], "trigbits") && n == 3) trigbits((uint32_t)atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "kinds") && n == 3) kinds((uint32_t)atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "lag") && n == 3) lag((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "bursts") && n >= 2) bursts(atoi(w[1]), n > 2 ? (float)atof(w[2]) : 10);
 	else if (!strcmp(w[0], "notch") && n == 2) notch(atoi(w[1]));
 	else if (!strcmp(w[0], "busy") && n == 3) busy(strtoul(w[1], NULL, 0), atoi(w[2]));
