@@ -229,6 +229,87 @@ static void diag_bus(void)
 	*sel = was;
 }
 
+/* PLL settling: a carrier 5 MHz above @p to (a crystal harmonic) through @p hops hops, in 10 us windows. Each hop votes with
+ * its phase step only, so passing Wi-Fi bursts do not swamp the rest. */
+static void settle(uint32_t from, uint32_t to, int hops)
+{
+	enum { win = 160, wins = 102 };
+	static float dre[wins], dim[wins], pw[wins];
+	struct esp_sdr_probe_hop h;
+	struct esp_sdr_rx_burst b;
+	uint32_t at = 0;
+
+	memset(dre, 0, sizeof(dre)); memset(dim, 0, sizeof(dim)); memset(pw, 0, sizeof(pw));
+	for (int k = 0; k < hops; k++) {
+		float lr = 0, li = 0;
+		int rc = esp_sdr_probe_hop(from, &h);
+		sdr_busy_wait_us(1000);
+		if (rc == 0) rc = esp_sdr_probe_hop_capture(to, 100, 16380, &b, &at);
+		if (rc != 0) { P("settle: rc %d\n", rc); return; }
+		for (int w = 0; w < wins; w++) {
+			float zr = 0, zi = 0;
+			for (int j = 0; j < win; j++) {
+				/* 5 MHz at 16 MS/s: 5/16 turn a sample */
+				static const float c16[16] = {1, .92388f, .70711f, .38268f, 0, -.38268f, -.70711f, -.92388f,
+							      -1, -.92388f, -.70711f, -.38268f, 0, .38268f, .70711f, .92388f};
+				const int ph = (w * win + j) * 5 & 15;
+				const uint32_t v = b.words[w * win + j];
+				const float i = esp_sdr_rx_i(v), q = esp_sdr_rx_q(v), c = c16[ph], s = c16[(ph + 12) & 15];
+				zr += i * c + q * s; zi += q * c - i * s;
+			}
+			pw[w] += zr * zr + zi * zi;
+			if (w > 0) {
+				const float re = zr * lr + zi * li, im = zi * lr - zr * li, m = hypotf(re, im) + 1e-6f;
+				dre[w] += re / m; dim[w] += im / m;
+			}
+			lr = zr; li = zi;
+		}
+	}
+	P("settle %lu -> %lu, %d hops, hop starts at %.1f us\n", (unsigned long)from, (unsigned long)to, hops, at / 16.0);
+	for (int w = 0; w < wins; w += w < 30 ? 1 : 10)
+		P("  %4d us: amp %.2f, coherence %.2f, error %.2f kHz\n", w * 10, (double)(sqrtf(pw[w] / hops) / win),
+		  (double)(hypotf(dre[w], dim[w]) / hops), (double)(atan2f(dim[w], dre[w]) / (2 * (float)M_PI) * 100));
+}
+
+/* The 2.4 GHz band through the hop table: noise power without DC at each MHz, from the hardware estimator. */
+static void sweep(uint32_t settle_us, int n)
+{
+	static float peak[85], low[85];
+	struct esp_sdr_probe_hop h;
+	struct esp_sdr_probe_est e;
+	const int64_t t0 = sdr_uptime_ms();
+
+	for (int k = 0; k < n; k++)
+		for (int i = 0; i < 85; i++) {
+			int rc = esp_sdr_probe_hop(2400U + i, &h);
+			sdr_busy_wait_us(settle_us);
+			if (rc == 0) rc = esp_sdr_probe_est(4095, 0, &e);
+			if (rc != 0) { P("sweep: rc %d at %d\n", rc, 2400 + i); return; }
+			const float di = e.reg[5] / 64.0f / 4096, dq = e.reg[6] / 64.0f / 4096;
+			const float p = e.reg[7] * 8.0f / 4096 - di * di - dq * dq;
+			if (k == 0 || p > peak[i]) peak[i] = p;
+			if (k == 0 || p < low[i]) low[i] = p;
+		}
+	P("sweep: %d x 85 MHz in %lld ms; MHz: lowest/highest dB\n", n, (long long)(sdr_uptime_ms() - t0));
+	for (int i = 0; i < 85; i++)
+		P("%d:%.0f/%.0f%s", 2400 + i, (double)(10 * log10f(low[i] > .1f ? low[i] : .1f)),
+		  (double)(10 * log10f(peak[i] > .1f ? peak[i] : .1f)), i % 12 == 11 ? "\n" : " ");
+	P("\n");
+}
+
+/* The receiver's own level registers, as libphy reads them (phy_get_noise_floor, phy_get_rssi, read_hw_noisefloor). */
+static void levels(int n)
+{
+	for (int k = 0; k < n; k++) {
+		const int nf = (int)(*(volatile uint32_t *)0x6001c050 & 1023) - 1024;
+		const int rssi = (int)(*(volatile uint32_t *)0x6001c06c >> 8 & 255) + (nf >> 2);
+		const uint32_t v = *(volatile uint32_t *)0x6001c08c;
+		P("levels: noise floor %.2f, last rssi %d, hw floor %.2f, sat field %lu, cca %lu\n", nf / 4.0, rssi,
+		  (((int)(v & 4095) - 4096) >> 2) / 4.0, (unsigned long)(v >> 12 & 127), (unsigned long)(*(volatile uint32_t *)0x6001c01c & 255));
+		sdr_busy_wait_us(50000);
+	}
+}
+
 bool probe_cmd(char **w, int n)
 {
 	if (!strcmp(w[0], "tune") && n == 2) P("tune: %d\n", esp_sdr_set_freq((uint32_t)atoi(w[1])));
@@ -245,6 +326,10 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "beacons") && n == 2) beacons(atoi(w[1]));
 	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
+	else if (!strcmp(w[0], "settle") && n == 4) settle((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]));
+	else if (!strcmp(w[0], "sweep") && n == 3) sweep((uint32_t)atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "levels") && n == 2) levels(atoi(w[1]));
+	else if (!strcmp(w[0], "hopload") && n == 2) P("hopload: %d\n", esp_sdr_probe_hop_load((uint32_t)atoi(w[1])));
 	else if (!strcmp(w[0], "corr") && n == 4) corr(atoi(w[1]), atoi(w[2]), atoi(w[3]) > 0 ? atoi(w[3]) : 1);
 	else return false;
 	return true;

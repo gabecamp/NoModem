@@ -28,5 +28,10 @@ struct esp_sdr_probe_hop {
 };
 /** Retune the receiver from the hardware hop table, 2400..2484 MHz. 0, -EINVAL, -EAGAIN, -ETIMEDOUT, -EIO. */
 int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out);
+/** Put @p mhz, the frequency now tuned (2320 MHz up), in the table's last slot: a hop to 2484 then goes there. 0: undo. */
+int esp_sdr_probe_hop_load(uint32_t mhz);
+/** A 16 MS/s burst with a hop started @p delay_us into it, at about sample *@p hop_sample. */
+int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, struct esp_sdr_rx_burst *burst,
+			      uint32_t *hop_sample);
 
 #endif

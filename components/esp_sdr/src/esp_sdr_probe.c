@@ -97,6 +97,9 @@ int esp_sdr_probe_corr(uint32_t len, int step, struct esp_sdr_probe_est *out)
 extern uint8_t rom_chip_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add);
 
 #define HOP_CTRL_REG   0x6000e0c4U
+extern uint16_t read_pll_cap(void);
+
+#define HOP_DATA_REG   0x6000e148U
 #define HOP_READ_REG   0x6000e0c0U
 #define HOP_INDEX_REG  0x6000e150U
 #define HOP_BUSY_REG   0x6000e168U
@@ -115,27 +118,14 @@ static int hop_wait(void)
 	return 0;
 }
 
-/* The table is only read. The next esp_sdr_set_freq() programs the PLL the normal way again. */
-int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out)
+/* Entry i of the table into the PLL. Caller holds esp_sdr_lock. */
+IRAM_ATTR static int hop_fire(uint32_t i, uint32_t *cycles)
 {
-	const uint32_t i = mhz - 2400U;
-	uint32_t ctrl, start;
+	const uint32_t ctrl = (REG_READ(HOP_CTRL_REG) & ~(0xffU | HOP_HW_OFF | HOP_TRIGGER)) | (2U * i & 0xffU);
+	uint32_t start;
 	int ret;
 
-	if (mhz < 2400U || mhz > 2484U) return -EINVAL;
-	sdr_mutex_lock(&esp_sdr_lock);
-	if (!esp_sdr_ready) {
-		sdr_mutex_unlock(&esp_sdr_lock);
-		return -EAGAIN;
-	}
-	regi2c_enter_critical();
-	ctrl = REG_READ(HOP_CTRL_REG) & ~HOP_TRIGGER;
-	for (uint32_t k = 0; k < 2U; k++) {
-		REG_WRITE(HOP_CTRL_REG, (ctrl & ~0xffU) | (3U * i + k));
-		out->entry[k] = REG_READ(HOP_READ_REG);
-	}
 	REG_WRITE(HOP_INDEX_REG, (REG_READ(HOP_INDEX_REG) & 0xf00fffffU) | i << 20);
-	ctrl = (ctrl & ~(0xffU | HOP_HW_OFF)) | (2U * i & 0xffU);
 	REG_WRITE(HOP_CTRL_REG, ctrl);
 	ret = hop_wait();
 	start = sdr_cycles32();
@@ -145,11 +135,106 @@ int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out)
 		sdr_busy_wait_us(1);
 		ret = hop_wait();
 	}
-	out->cycles = sdr_cycles32() - start;
+	*cycles = sdr_cycles32() - start;
+	return ret;
+}
+
+static uint32_t table_read(uint32_t addr)
+{
+	REG_WRITE(HOP_CTRL_REG, (REG_READ(HOP_CTRL_REG) & ~0xffU) | addr);
+	return REG_READ(HOP_READ_REG);
+}
+
+static void table_write(uint32_t addr, uint32_t v)
+{
+	REG_WRITE(HOP_CTRL_REG, (REG_READ(HOP_CTRL_REG) & ~0xffU) | addr);
+	REG_WRITE(HOP_DATA_REG, v);
+	REG_WRITE(HOP_CTRL_REG, REG_READ(HOP_CTRL_REG) | BIT(9));
+	REG_WRITE(HOP_CTRL_REG, REG_READ(HOP_CTRL_REG) & ~BIT(9));
+}
+
+/* The next esp_sdr_set_freq() programs the PLL the normal way again. */
+int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out)
+{
+	const uint32_t i = mhz - 2400U;
+	int ret;
+
+	if (mhz < 2400U || mhz > 2484U) return -EINVAL;
+	sdr_mutex_lock(&esp_sdr_lock);
+	if (!esp_sdr_ready) {
+		sdr_mutex_unlock(&esp_sdr_lock);
+		return -EAGAIN;
+	}
+	regi2c_enter_critical();
+	for (uint32_t k = 0; k < 2U; k++) out->entry[k] = table_read(3U * i + k);
+	ret = hop_fire(i, &out->cycles);
 	out->now = REG_READ(HOP_NOW_REG) >> 17 & 127U;
 	out->pll = (uint32_t)rom_chip_i2c_readReg(0x63, 1, 3) << 16 | (uint32_t)rom_chip_i2c_readReg(0x63, 1, 4) << 8 |
 		   rom_chip_i2c_readReg(0x63, 1, 5);
 	regi2c_exit_critical();
 	sdr_mutex_unlock(&esp_sdr_lock);
 	return ret == 0 && out->now != i ? -EIO : ret;
+}
+
+int esp_sdr_probe_hop_load(uint32_t mhz)
+{
+	static uint32_t saved[2];
+	static bool loaded;
+	const uint32_t at = 3U * 84U;
+	int ret = 0;
+
+	sdr_mutex_lock(&esp_sdr_lock);
+	regi2c_enter_critical();
+	if (mhz == 0U) {
+		if (loaded) for (uint32_t k = 0; k < 2U; k++) table_write(at + k, saved[k]);
+		loaded = false;
+	} else if (!esp_sdr_ready || esp_sdr_freq_mhz != mhz || mhz < 2320U) {
+		ret = -EINVAL;	/* the capacitor code comes from a normal tune to mhz, without the 5/6 divider */
+	} else {
+		const uint32_t cap = read_pll_cap() & 511U;
+		if (!loaded) for (uint32_t k = 0; k < 2U; k++) saved[k] = table_read(at + k);
+		loaded = true;
+		table_write(at, (saved[0] & 0x0f00U) | 0x8000U | (cap & 255U) | (cap >> 8) << 12);
+		table_write(at + 1U, (uint32_t)(((uint64_t)mhz << 16) / 30U) - (32U << 16));
+	}
+	regi2c_exit_critical();
+	sdr_mutex_unlock(&esp_sdr_lock);
+	return ret;
+}
+
+int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, struct esp_sdr_rx_burst *burst,
+			      uint32_t *hop_sample)
+{
+	const uint32_t ctrl = DUMP_CTRL_RUN | DUMP_CTRL_16MSPS | FIELD_PREP(DUMP_CTRL_COUNT, count);
+	uint32_t usage, saved, t0, cycles;
+	int ret;
+
+	if (mhz < 2400U || mhz > 2484U || count > ESP_SDR_SAMPLES_MAX || esp_sdr_bank_usage(&usage) != 0) return -EINVAL;
+	sdr_mutex_lock(&esp_sdr_lock);
+	if (!esp_sdr_ready) {
+		sdr_mutex_unlock(&esp_sdr_lock);
+		return -EAGAIN;
+	}
+	(void)esp_sdr_rx_gain_refresh();
+	regi2c_enter_critical();
+	saved = esp_sdr_dump_arm(usage);
+	REG_WRITE(DUMP_CTRL_REG, ctrl);
+	t0 = sdr_cycles32();
+	REG_WRITE(DUMP_CTRL_REG, ctrl | DUMP_CTRL_TRIGGER);
+	REG_WRITE(DUMP_CTRL_REG, ctrl);
+	sdr_busy_wait_us(delay_us);
+	*hop_sample = sdr_cycles_to_us(sdr_cycles32() - t0) * 16U;
+	ret = hop_fire(mhz - 2400U, &cycles);
+	while ((REG_READ(DUMP_CTRL_REG) & DUMP_CTRL_DONE) == 0U) {
+		if (sdr_cycles_to_us(sdr_cycles32() - t0) > DUMP_TIMEOUT_US) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+	esp_sdr_dump_disarm(saved);
+	regi2c_exit_critical();
+	sdr_mutex_unlock(&esp_sdr_lock);
+	burst->words = esp_sdr_rx_burst_words();
+	burst->count = count;
+	return ret;
 }
