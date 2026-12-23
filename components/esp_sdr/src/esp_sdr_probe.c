@@ -2,6 +2,7 @@
 /* Receive-only experiments on undocumented baseband blocks: the dump engine's source selector and the
  * power / correlation estimator. Register meanings are inferred from Espressif's libphy.a. */
 
+#include "esp_heap_caps.h"
 #include <errno.h>
 
 #include "esp_sdr_priv.h"
@@ -176,26 +177,26 @@ int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out)
 	return ret == 0 && out->now != i ? -EIO : ret;
 }
 
-int esp_sdr_probe_hop_load(uint32_t mhz)
+int esp_sdr_probe_hop_load(uint32_t slot, uint32_t mhz)
 {
-	static uint32_t saved[2];
-	static bool loaded;
-	const uint32_t at = 3U * 84U;
+	static uint32_t (*saved)[2];	/* the factory entries, cap word 0: slot not loaded; PSRAM, internal RAM is short */
 	int ret = 0;
 
+	if (slot > 84U) return -EINVAL;
+	if (!saved) saved = heap_caps_calloc(85, sizeof(*saved), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!saved) return -ENOMEM;
 	sdr_mutex_lock(&esp_sdr_lock);
 	regi2c_enter_critical();
 	if (mhz == 0U) {
-		if (loaded) for (uint32_t k = 0; k < 2U; k++) table_write(at + k, saved[k]);
-		loaded = false;
+		if (saved[slot][0] != 0U) for (uint32_t k = 0; k < 2U; k++) table_write(3U * slot + k, saved[slot][k]);
+		saved[slot][0] = 0;
 	} else if (!esp_sdr_ready || esp_sdr_freq_mhz != mhz || mhz < 2320U) {
 		ret = -EINVAL;	/* the capacitor code comes from a normal tune to mhz, without the 5/6 divider */
 	} else {
 		const uint32_t cap = read_pll_cap() & 511U;
-		if (!loaded) for (uint32_t k = 0; k < 2U; k++) saved[k] = table_read(at + k);
-		loaded = true;
-		table_write(at, (saved[0] & 0x0f00U) | 0x8000U | (cap & 255U) | (cap >> 8) << 12);
-		table_write(at + 1U, (uint32_t)(((uint64_t)mhz << 16) / 30U) - (32U << 16));
+		if (saved[slot][0] == 0U) for (uint32_t k = 0; k < 2U; k++) saved[slot][k] = table_read(3U * slot + k);
+		table_write(3U * slot, (saved[slot][0] & 0x0f00U) | 0x8000U | (cap & 255U) | (cap >> 8) << 12);
+		table_write(3U * slot + 1U, (uint32_t)(((uint64_t)mhz << 16) / 30U) - (32U << 16));
 	}
 	regi2c_exit_critical();
 	sdr_mutex_unlock(&esp_sdr_lock);

@@ -136,7 +136,7 @@ static bool needs_radio(const char *c)
 	       !strcmp(c, "tune") || !strcmp(c, "tap") || !strcmp(c, "tapall") || !strcmp(c, "est") || !strcmp(c, "trace") || !strcmp(c, "mux") ||
 	       !strcmp(c, "ab") || !strcmp(c, "words") || !strcmp(c, "beacons") || !strcmp(c, "hop") ||
 	       !strcmp(c, "diagbus") || !strcmp(c, "corr") || !strcmp(c, "settle") ||
-	       !strcmp(c, "sweep") || !strcmp(c, "levels") || !strcmp(c, "hopload") || !strcmp(c, "fall") || !strcmp(c, "packets");
+	       !strcmp(c, "sweep") || !strcmp(c, "levels") || !strcmp(c, "hopload") || !strcmp(c, "fall") || !strcmp(c, "packets") || !strcmp(c, "busy");
 }
 
 static bool run(char **w, int n)

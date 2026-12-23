@@ -207,7 +207,15 @@ void ui_selftest(int cells, int wrong, int phantoms)
 #define FALL_X0 XM
 #define FALL_W (LCD_W - 2 * XM)
 static uint8_t (*fall)[UI_FALL_COLS];
-static volatile uint32_t fall_n;	/* lines written since the start */
+static volatile uint32_t fall_n;	/* lines written since the axis was set */
+static uint16_t *fall_mhz;	/* UI_FALL_COLS of them */
+
+void ui_fall_axis(const uint16_t *mhz)
+{
+	if (!g_up) return;
+	fall_n = 0;
+	memcpy(fall_mhz, mhz, UI_FALL_COLS * sizeof(*mhz));
+}
 
 void ui_fall_row(const uint8_t *db)
 {
@@ -324,9 +332,10 @@ static void put(struct line *l, int col, uint8_t attr, const char *fmt, ...)
 		if (col + i >= 0) l->t[col + i] = t[i], l->a[col + i] = attr;
 }
 
-#define NVIEWS 4
+#define NVIEWS 5
 #define V_FALL 3
-static int view;	/* 0 status, 1 cells, 2 system, 3 waterfall */
+#define V_CELLS 4
+static int view;	/* 0 status, 1 cells, 2 system, 3 waterfall 2.4 GHz, 4 waterfall cell bands */
 
 static void build(const struct data *d, uint32_t up_s)
 {
@@ -397,22 +406,28 @@ static void build(const struct data *d, uint32_t up_s)
 			put(l, 2, r->snr < 3 ? A_MAG : A_TXT, "%.0fdB snr %.0f", (double)r->sig, (double)r->snr);
 			put(l, -1, A_DIM, "%s", r->plmn);
 		}
-	} else if (view == V_FALL) {
+	} else if (view >= V_FALL) {
 		l = add(2, 0);
-		put(l, 0, A_ORG, "WATERFALL");
+		put(l, 0, A_ORG, view == V_CELLS ? "CELL BANDS" : "WATERFALL");
 		if (d->state == UI_FALL && fall_n) {
 			const uint8_t *row = fall[(fall_n - 1) % FALL_RING];
 			int best = 0;
 			for (int i = 1; i < UI_FALL_COLS; i++) if (row[i] > row[best]) best = i;
-			put(l, -1, A_TEAL, "%d MHz +%2d", 2400 + best, row[best]);
+			put(l, -1, A_TEAL, "%d MHz +%2d", fall_mhz[best], row[best]);
 		} else {
 			put(l, -1, A_DIM, d->state == UI_IDLE ? "hold=start" : "%s runs", names[d->state]);
 		}
 		add(0, FALL_Y + FALL_H - cy);	/* fall_draw() paints over this */
-		l = add(2, 0);			/* Wi-Fi channel centres: 2412, 2437, 2462 MHz */
-		put(l, 2, A_DIM, "ch1");
-		put(l, 10, A_DIM, "ch6");
-		put(l, 17, A_DIM, "ch11");
+		l = add(2, 0);
+		if (view == V_CELLS) {		/* 2349..2360 MHz, then 2618..2690 */
+			put(l, 0, A_DIM, "2350");
+			put(l, 5, A_DIM, "2620");
+			put(l, -1, A_DIM, "2690");
+		} else {			/* Wi-Fi channel centres: 2412, 2437, 2462 MHz */
+			put(l, 2, A_DIM, "ch1");
+			put(l, 10, A_DIM, "ch6");
+			put(l, 17, A_DIM, "ch11");
+		}
 	} else {
 		l = add(2, 0);
 		put(l, 0, A_ORG, "SYSTEM");
@@ -510,7 +525,7 @@ static void fall_draw(void)
 {
 	static uint32_t drawn;
 	const uint32_t n = fall_n;
-	if (n == drawn) return;
+	if (n == drawn || n == 0) return;
 	drawn = n;
 	uint16_t lut[39];
 	for (int i = 0; i < 39; i++) lut[i] = heat(i);
@@ -595,10 +610,10 @@ static void button(const struct data *d, int64_t now_ms)
 		if (held < HOLD_MS) {
 			view = (view + 1) % NVIEWS;
 			redraw_all();
-			if (view == V_FALL && d->state == UI_IDLE) inject("fall\r");
-			else if (d->state == UI_FALL) inject("\r");
+			if (d->state == UI_FALL) inject("\r");	/* stop the page left */
+			if (view >= V_FALL && (d->state == UI_IDLE || d->state == UI_FALL)) inject(view == V_CELLS ? "fall cells\r" : "fall\r");
 		} else if (held < LOCK_MS) {
-			inject(d->state != UI_IDLE ? "\r" : view == V_FALL ? "fall\r" : "scan\r");
+			inject(d->state != UI_IDLE ? "\r" : view == V_CELLS ? "fall cells\r" : view == V_FALL ? "fall\r" : "scan\r");
 		} else if (d->state != UI_IDLE) {
 			inject("\r");
 		} else if (d->ncells > 0) {
@@ -632,7 +647,7 @@ static void ui_task(void *arg)
 			button(&d, ms);
 			build(&d, (uint32_t)(ms / 1000));
 			flush();
-			if (view == V_FALL) fall_draw();
+			if (view >= V_FALL) fall_draw();
 		}
 		vTaskDelay(pdMS_TO_TICKS(40));
 	}
@@ -645,8 +660,9 @@ void ui_init(void)
 	shown = cur ? cur + NLINES : NULL;
 	strip = heap_caps_malloc(LCD_W * BAND * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 	dma_done = xSemaphoreCreateBinary();
+	fall_mhz = heap_caps_calloc(UI_FALL_COLS, sizeof(*fall_mhz), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 	fall = heap_caps_calloc(FALL_RING, sizeof(*fall), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-	if (!gp || !cur || !strip || !dma_done || !fall) {
+	if (!gp || !cur || !strip || !dma_done || !fall || !fall_mhz) {
 		P("ui: no memory for the display, running without it\n");
 		return;
 	}
