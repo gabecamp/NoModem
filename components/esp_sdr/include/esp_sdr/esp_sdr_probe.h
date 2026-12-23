@@ -16,6 +16,10 @@ struct esp_sdr_probe_est {
 /** One run of the hardware estimator over @p len samples, tone step -512..511. 0, -EINVAL, -EAGAIN, -ETIMEDOUT. */
 int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out);
 
+/** As esp_sdr_probe_est() with the tone generator running as the correlator's reference: reg[0..3] are the products.
+ *  Lab builds only (idf.py -D SDR_PROBE_LAB=1), 2320..2450 MHz, else -ENOTSUP / -EPERM; -EBUSY: transmitter not off. */
+int esp_sdr_probe_corr(uint32_t len, int step, struct esp_sdr_probe_est *out);
+
 struct esp_sdr_probe_hop {
 	uint32_t entry[2];	/* the table's cap word and PLL word */
 	uint32_t pll;		/* the PLL word read back from the synthesiser */

@@ -19,6 +19,12 @@
 #define EST_TIMEOUT_US 5000U
 #define NCO_REG        0x60006040U
 #define NCO_STEP       GENMASK(9, 0)
+#define NCO_ATT        GENMASK(17, 10)
+#define NCO_EN         BIT(18)
+#define TONE_DAC_REG   0x60006000U
+#define TONE_MUX_REG   0x600061e4U
+
+extern int rom_pbus_rd(int block, int reg);
 
 int esp_sdr_probe_tap(uint32_t config, enum esp_sdr_rate rate, size_t count, struct esp_sdr_rx_burst *burst)
 {
@@ -28,7 +34,9 @@ int esp_sdr_probe_tap(uint32_t config, enum esp_sdr_rate rate, size_t count, str
 	return ret;
 }
 
-int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out)
+/* The estimator multiplies by the tone generator (NCO). Only its enable bit is set, for one run; the switches that feed
+ * the tone to the DAC (0x60006000 bit 26, 0x600061e4 bit 10) and the transmitter's power are left off. */
+static int est_run(uint32_t len, int step, bool tone, struct esp_sdr_probe_est *out)
 {
 	uint32_t nco, start;
 	int ret = 0;
@@ -39,9 +47,17 @@ int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out)
 		sdr_mutex_unlock(&esp_sdr_lock);
 		return -EAGAIN;
 	}
-	/* Only the step field: the tone's enable bit (18) stays clear, so nothing is keyed. */
 	nco = REG_READ(NCO_REG);
-	REG_WRITE(NCO_REG, (nco & ~NCO_STEP) | ((uint32_t)step & NCO_STEP));
+	if (tone) {
+		if (esp_sdr_freq_mhz < 2320U || esp_sdr_freq_mhz > 2450U) ret = -EPERM;
+		else if (rom_pbus_rd(4, 1) != 0 || rom_pbus_rd(5, 1) != 0 || (REG_READ(TONE_DAC_REG) & BIT(26)) == 0U ||
+			 (REG_READ(TONE_MUX_REG) & BIT(10)) != 0U) ret = -EBUSY;
+		if (ret != 0) {
+			sdr_mutex_unlock(&esp_sdr_lock);
+			return ret;
+		}
+	}
+	REG_WRITE(NCO_REG, (nco & ~(NCO_STEP | NCO_ATT | NCO_EN)) | ((uint32_t)step & NCO_STEP) | (tone ? NCO_EN : 0U));
 	REG_WRITE(EST_MODE_REG, (REG_READ(EST_MODE_REG) & 0xf3ffffffU) | BIT(26));
 	REG_WRITE(EST_CTRL_REG, (REG_READ(EST_CTRL_REG) & 0xffe60000U) | BIT(20) | FIELD_PREP(EST_CTRL_LEN, len) |
 				EST_CTRL_EN);
@@ -62,6 +78,20 @@ int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out)
 	REG_WRITE(NCO_REG, nco);
 	sdr_mutex_unlock(&esp_sdr_lock);
 	return ret;
+}
+
+int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out)
+{
+	return est_run(len, step, false, out);
+}
+
+int esp_sdr_probe_corr(uint32_t len, int step, struct esp_sdr_probe_est *out)
+{
+#ifdef SDR_PROBE_LAB
+	return est_run(len, step, true, out);
+#else
+	return -ENOTSUP;
+#endif
 }
 
 extern uint8_t rom_chip_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add);

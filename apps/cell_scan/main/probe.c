@@ -173,6 +173,34 @@ static void beacons(int captures)
 	P("\n");
 }
 
+/* Correlator amplitudes at +-step beside a software DFT of a separate capture, both per sample. */
+static void corr(int from, int to, int by)
+{
+	const uint32_t len = 16383;
+	struct esp_sdr_probe_est e;
+	struct esp_sdr_rx_burst b;
+
+	for (int step = from; step <= to; step += by) {
+		int rc = esp_sdr_probe_corr(len, step, &e);
+		if (rc != 0) { P("corr: rc %d\n", rc); return; }
+		if (esp_sdr_rx_capture_at(ESP_SDR_RATE_80MSPS, 16380, &b, 0, 0, NULL) != 0) return;
+		const float r0 = e.reg[0], r1 = e.reg[1], r2 = e.reg[2], r3 = e.reg[3];
+		float c = 1, s = 0, pr = 0, pi = 0, mr = 0, mi = 0;
+		const float w = 2.0f * (float)M_PI * (float)step / 512.0f, cw = cosf(w), sw = sinf(w);
+		int n = 0;
+		for (size_t j = 8; j < b.count; j++, n++) {
+			const float i = esp_sdr_rx_i(b.words[j]), q = esp_sdr_rx_q(b.words[j]);
+			pr += i * c + q * s; pi += q * c - i * s;
+			mr += i * c - q * s; mi += q * c + i * s;
+			const float t = c * cw - s * sw; s = s * cw + c * sw; c = t;
+			if ((n & 511) == 511) { c = 1; s = 0; }	/* the step repeats every 512 samples */
+		}
+		P("corr %4d %8.3f MHz: %ld %ld %ld %ld  hw+ %.0f hw- %.0f  soft+ %.3f soft- %.3f\n", step, step * 0.15625,
+		  (long)e.reg[0], (long)e.reg[1], (long)e.reg[2], (long)e.reg[3], (double)(hypotf(r0 + r3, r1 - r2) / len),
+		  (double)(hypotf(r0 - r3, r1 + r2) / len), (double)(hypotf(pr, pi) / n), (double)(hypotf(mr, mi) / n));
+	}
+}
+
 static void hop(uint32_t mhz)
 {
 	struct esp_sdr_probe_hop h;
@@ -217,6 +245,7 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "beacons") && n == 2) beacons(atoi(w[1]));
 	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
+	else if (!strcmp(w[0], "corr") && n == 4) corr(atoi(w[1]), atoi(w[2]), atoi(w[3]) > 0 ? atoi(w[3]) : 1);
 	else return false;
 	return true;
 }
