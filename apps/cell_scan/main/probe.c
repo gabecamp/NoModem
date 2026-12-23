@@ -152,6 +152,55 @@ static void words(uint32_t k, int captures)
 	P("\nwords: %d changes shown\n", printed);
 }
 
+/* Channel numbers in the DS element (03 01 ch) of 1 Mbit/s beacons, from the received-byte lane. */
+static void beacons(int captures)
+{
+	struct esp_sdr_rx_burst b;
+	int seen[15] = {0};
+
+	for (int c = 0; c < captures; c++) {
+		if (esp_sdr_probe_tap(0x2ca248, ESP_SDR_RATE_16MSPS, 16380, &b) != 0) return;
+		size_t j = 9;
+		while (j < b.count && (b.words[j] >> 16 & 255) == (b.words[j - 1] >> 16 & 255)) j++;
+		/* one byte per 8 us = 128 words, read mid-byte */
+		for (j += 64; j + 256 < b.count; j += 128) {
+			const uint32_t ch = (b.words[j + 256] >> 16 & 255);
+			if ((b.words[j] >> 16 & 255) == 3 && (b.words[j + 128] >> 16 & 255) == 1 && ch >= 1 && ch <= 14) seen[ch]++;
+		}
+	}
+	P("beacons in %d captures:", captures);
+	for (int ch = 1; ch < 15; ch++) if (seen[ch]) P(" ch%d x%d", ch, seen[ch]);
+	P("\n");
+}
+
+static void hop(uint32_t mhz)
+{
+	struct esp_sdr_probe_hop h;
+	int rc = esp_sdr_probe_hop(mhz, &h);
+	P("hop %lu: rc %d, %lu cycles, now %lu, entry %08lx %06lx, pll %06lx\n", (unsigned long)mhz, rc, (unsigned long)h.cycles,
+	  2400UL + h.now, (unsigned long)h.entry[0], (unsigned long)h.entry[1], (unsigned long)h.pll);
+}
+
+/* The MAC's diag registers beside dump words 2..5, for each diagsel value. */
+static void diag_bus(void)
+{
+	static const uint32_t regs[4] = {0x60033d78, 0x60033d7c, 0x60033d80, 0x60033d84};
+	static uint32_t a[16], o[16];
+	volatile uint32_t *sel = (volatile uint32_t *)0x60033d88;
+	const uint32_t was = *sel;
+
+	for (uint32_t v = 0; v < 32; v++) {
+		*sel = v;
+		P("sel %lu(%lu) diag", (unsigned long)v, (unsigned long)*sel);
+		for (int k = 0; k < 4; k++) P(" %08lx", (unsigned long)*(volatile uint32_t *)regs[k]);
+		signature(a, o);
+		P(" words");
+		for (int k = 2; k < 7; k++) P(" %08lx%s", (unsigned long)o[k], a[k] == o[k] ? "" : "*");
+		P("\n");
+	}
+	*sel = was;
+}
+
 bool probe_cmd(char **w, int n)
 {
 	if (!strcmp(w[0], "tune") && n == 2) P("tune: %d\n", esp_sdr_set_freq((uint32_t)atoi(w[1])));
@@ -165,6 +214,9 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "mux")) mux();
 	else if (!strcmp(w[0], "ab") && n == 3) ab(strtoul(w[1], NULL, 16), atoi(w[2]));
 	else if (!strcmp(w[0], "words") && n == 3) words(strtoul(w[1], NULL, 10) & 15, atoi(w[2]));
+	else if (!strcmp(w[0], "beacons") && n == 2) beacons(atoi(w[1]));
+	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
+	else if (!strcmp(w[0], "diagbus")) diag_bus();
 	else return false;
 	return true;
 }

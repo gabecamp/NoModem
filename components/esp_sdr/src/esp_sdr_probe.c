@@ -63,3 +63,63 @@ int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out)
 	sdr_mutex_unlock(&esp_sdr_lock);
 	return ret;
 }
+
+extern uint8_t rom_chip_i2c_readReg(uint8_t block, uint8_t host_id, uint8_t reg_add);
+
+#define HOP_CTRL_REG   0x6000e0c4U
+#define HOP_READ_REG   0x6000e0c0U
+#define HOP_INDEX_REG  0x6000e150U
+#define HOP_BUSY_REG   0x6000e168U
+#define HOP_NOW_REG    0x6000e170U
+#define HOP_TRIGGER    BIT(8)
+#define HOP_HW_OFF     BIT(25)
+#define HOP_TIMEOUT_US 1000U
+
+static int hop_wait(void)
+{
+	const uint32_t start = sdr_cycles32();
+
+	while ((REG_READ(HOP_BUSY_REG) & BIT(31)) != 0U) {
+		if (sdr_cycles_to_us(sdr_cycles32() - start) > HOP_TIMEOUT_US) return -ETIMEDOUT;
+	}
+	return 0;
+}
+
+/* The table is only read. The next esp_sdr_set_freq() programs the PLL the normal way again. */
+int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out)
+{
+	const uint32_t i = mhz - 2400U;
+	uint32_t ctrl, start;
+	int ret;
+
+	if (mhz < 2400U || mhz > 2484U) return -EINVAL;
+	sdr_mutex_lock(&esp_sdr_lock);
+	if (!esp_sdr_ready) {
+		sdr_mutex_unlock(&esp_sdr_lock);
+		return -EAGAIN;
+	}
+	regi2c_enter_critical();
+	ctrl = REG_READ(HOP_CTRL_REG) & ~HOP_TRIGGER;
+	for (uint32_t k = 0; k < 2U; k++) {
+		REG_WRITE(HOP_CTRL_REG, (ctrl & ~0xffU) | (3U * i + k));
+		out->entry[k] = REG_READ(HOP_READ_REG);
+	}
+	REG_WRITE(HOP_INDEX_REG, (REG_READ(HOP_INDEX_REG) & 0xf00fffffU) | i << 20);
+	ctrl = (ctrl & ~(0xffU | HOP_HW_OFF)) | (2U * i & 0xffU);
+	REG_WRITE(HOP_CTRL_REG, ctrl);
+	ret = hop_wait();
+	start = sdr_cycles32();
+	if (ret == 0) {
+		REG_WRITE(HOP_CTRL_REG, ctrl | HOP_TRIGGER);
+		REG_WRITE(HOP_CTRL_REG, ctrl);
+		sdr_busy_wait_us(1);
+		ret = hop_wait();
+	}
+	out->cycles = sdr_cycles32() - start;
+	out->now = REG_READ(HOP_NOW_REG) >> 17 & 127U;
+	out->pll = (uint32_t)rom_chip_i2c_readReg(0x63, 1, 3) << 16 | (uint32_t)rom_chip_i2c_readReg(0x63, 1, 4) << 8 |
+		   rom_chip_i2c_readReg(0x63, 1, 5);
+	regi2c_exit_critical();
+	sdr_mutex_unlock(&esp_sdr_lock);
+	return ret == 0 && out->now != i ? -EIO : ret;
+}

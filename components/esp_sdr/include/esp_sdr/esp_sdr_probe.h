@@ -16,4 +16,13 @@ struct esp_sdr_probe_est {
 /** One run of the hardware estimator over @p len samples, tone step -512..511. 0, -EINVAL, -EAGAIN, -ETIMEDOUT. */
 int esp_sdr_probe_est(uint32_t len, int step, struct esp_sdr_probe_est *out);
 
+struct esp_sdr_probe_hop {
+	uint32_t entry[2];	/* the table's cap word and PLL word */
+	uint32_t pll;		/* the PLL word read back from the synthesiser */
+	uint32_t now;		/* the entry the hardware reports */
+	uint32_t cycles;	/* trigger to idle (not to PLL lock) */
+};
+/** Retune the receiver from the hardware hop table, 2400..2484 MHz. 0, -EINVAL, -EAGAIN, -ETIMEDOUT, -EIO. */
+int esp_sdr_probe_hop(uint32_t mhz, struct esp_sdr_probe_hop *out);
+
 #endif
