@@ -1,0 +1,48 @@
+menu "ui_lcd (status screen)"
+    config UI_LCD_SPI_MHZ
+        int "LCD SPI clock, MHz (20 is clean; 40 showed noise on edges)"
+        default 20
+    config UI_LCD_BAND
+        int "Rows per DMA strip (8 = 5 KB of internal RAM, 2 = 1.3 KB)"
+        default 8
+    config UI_LCD_MOSI
+        int "LCD MOSI GPIO"
+        default 45
+    config UI_LCD_SCLK
+        int "LCD SCLK GPIO"
+        default 40
+    config UI_LCD_CS
+        int "LCD CS GPIO"
+        default 42
+    config UI_LCD_DC
+        int "LCD DC GPIO"
+        default 41
+    config UI_LCD_RST
+        int "LCD reset GPIO"
+        default 39
+    config UI_LCD_BL
+        int "LCD backlight GPIO"
+        default 46
+    config UI_LCD_BUTTON
+        int "Button GPIO (active low)"
+        default 0
+    config UI_LCD_INVERT
+        int "Invert panel colours (1 for this IPS panel)"
+        default 1
+    config UI_LCD_BGR
+        int "Panel colour order is BGR (1) instead of RGB (0)"
+        default 0
+    config UI_LCD_MIRROR_X
+        int "Mirror X after the 90 degree turn (0/1)"
+        default 1
+    config UI_LCD_MIRROR_Y
+        int "Mirror Y after the 90 degree turn (0/1)"
+        default 0
+    config UI_LCD_LED
+        bool "WS2812 status LED"
+        default n
+    config UI_LCD_LED_GPIO
+        int "WS2812 GPIO"
+        depends on UI_LCD_LED
+        default 38
+endmenu

@@ -4,3 +4,5 @@ CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # app_main runs the sockets itself (getaddrinfo, ESP_LOG): a little more than the default 3584 B
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=5120
+CONFIG_UI_LCD_LED=y
+CONFIG_UI_LCD_BAND=2

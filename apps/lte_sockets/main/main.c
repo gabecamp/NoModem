@@ -17,6 +17,7 @@
 #include "lwip/sockets.h"
 
 #include "lab_shell.h"
+#include "ui_lcd.h"
 #include "lte_netif.h"
 #include "sdr_os.h"
 
@@ -41,6 +42,99 @@ static volatile unsigned addresses; /* "got ip" events so far */
 static volatile unsigned losses;    /* "lost ip" events so far */
 static esp_ip4_addr_t first_ip, last_ip;
 
+static uint32_t now_ms(void)
+{
+	return (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());
+}
+
+/* ---- the status screen (components/ui_lcd): numbers the events leave here, drawn by the screen's own low-priority task ---- */
+enum { S_WAIT_SIM, S_SEARCH, S_SYNC, S_ATTACH, S_UP, S_LOST, S_STOP };
+static volatile int st = S_WAIT_SIM;
+static volatile unsigned tries, fails_in_row, ui_reconnects;
+static volatile uint32_t ip_addr, dns_addr, up_since_ms;
+static char last_err[48];
+static const char *const st_name[] = {"NO SIM", "SEARCH", "SYNC", "ATTACH", "ATTACHED", "LOST", "STOPPED"};
+static const int st_col[] = {UIC_MAG, UIC_ORG, UIC_ORG, UIC_ORG, UIC_TEAL, UIC_MAG, UIC_DIM};
+
+static void ui_err(const char *s) { snprintf(last_err, sizeof(last_err), "%s", s); }
+
+static void ui_led(void)
+{
+	static const uint8_t c[][3] = {{20, 0, 0}, {20, 8, 0}, {20, 8, 0}, {20, 8, 0}, {0, 20, 0}, {20, 0, 10}, {2, 2, 2}};
+	ui_lcd_led(c[st][0], c[st][1], c[st][2]);
+}
+
+static void ui_build(int view)
+{
+	struct ui_line *l;
+	struct lte_netif_stats ns;
+	lte_netif_stats(&ns);
+	const uint32_t up = now_ms() / 1000;
+	char a[16], b[16];
+	snprintf(a, sizeof(a), IPSTR, IP2STR((const esp_ip4_addr_t *)&ip_addr));
+	snprintf(b, sizeof(b), IPSTR, IP2STR((const esp_ip4_addr_t *)&dns_addr));
+	ui_led();
+	if (view == 0) {
+		l = ui_row(3);
+		ui_text(l, 0, UIC_ORG, "NOMODEM");
+		l = ui_row(3);
+		ui_text(l, 0, st_col[st], "%s", st_name[st]);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_TXT, "cell PCI %d", CONFIG_LTE_CELL_PCI);
+		ui_text(l, -1, UIC_TXT, "%d MHz", CONFIG_LTE_CELL_DL_MHZ);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_TEAL, "%s", st == S_UP ? a : "no address");
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "try %u  fails %u", tries, fails_in_row);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "up %02u:%02u:%02u", (unsigned)(up / 3600), (unsigned)(up / 60 % 60), (unsigned)(up % 60));
+		ui_text(l, -1, UIC_DIM, "1/3");
+	} else if (view == 1) {
+		l = ui_row(2);
+		ui_text(l, 0, UIC_ORG, "NETWORK");
+		ui_text(l, -1, UIC_DIM, "2/3");
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "ip");
+		ui_text(l, 4, UIC_TXT, "%s", st == S_UP ? a : "-");
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "dns");
+		ui_text(l, 4, UIC_TXT, "%s", dns_addr ? b : "-");
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "pkts up");
+		ui_text(l, 9, UIC_TEAL, "%u", (unsigned)ns.ul);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "pkts dn");
+		ui_text(l, 9, UIC_TEAL, "%u", (unsigned)ns.dl);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "drop");
+		ui_text(l, 9, UIC_MAG, "%u/%u", (unsigned)ns.ul_drop, (unsigned)ns.dl_drop);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "reconnects %u", ui_reconnects);
+	} else {
+		l = ui_row(2);
+		ui_text(l, 0, UIC_ORG, "SYSTEM");
+		ui_text(l, -1, UIC_DIM, "3/3");
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "sign-ins %u", (unsigned)ns.links);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "with ip %u  silent %u", (unsigned)ns.bearers, (unsigned)ns.silent);
+		l = ui_row(2);
+		ui_text(l, 0, UIC_DIM, "free heap %uk", (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+		l = ui_row(2);
+		ui_text(l, 0, last_err[0] ? UIC_MAG : UIC_DIM, "%s", last_err[0] ? "last error:" : "no errors");
+		if (last_err[0]) {
+			l = ui_row(2);
+			ui_text(l, 0, UIC_MAG, "%.*s", ui_cols(l), last_err);
+			if (strlen(last_err) > (size_t)ui_cols(l)) {
+				l = ui_row(2);
+				ui_text(l, 0, UIC_MAG, "%.*s", ui_cols(l), last_err + ui_cols(l));
+			}
+		}
+	}
+}
+
+static const struct ui_app ui_app = {.nviews = 3, .build = ui_build};
+
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
 	(void)arg;
@@ -56,15 +150,21 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 		losses++;
 		ESP_LOGI(TAG, "lost ip");
 	} else if (base == LTE_EVENT && id == LTE_EVENT_STARTED) {
+		st = S_SEARCH;
 		ESP_LOGI(TAG, "LTE started: the radio is up");
 	} else if (base == LTE_EVENT && id == LTE_EVENT_CONNECTING) {
 		const struct lte_event_connecting *event = data;
+		tries = event->attempt, fails_in_row = event->fails, st = S_ATTACH;
 		ESP_LOGI(TAG, "signing in (try %u, %u failed in a row)", (unsigned)event->attempt, (unsigned)event->fails);
 	} else if (base == LTE_EVENT && id == LTE_EVENT_CONNECTED) {
 		const struct lte_event_connected *event = data;
+		ip_addr = event->ip.addr, dns_addr = event->dns.addr, st = S_UP, fails_in_row = 0;
 		ESP_LOGI(TAG, "LTE connected: address " IPSTR ", DNS server " IPSTR, IP2STR(&event->ip), IP2STR(&event->dns));
 	} else if (base == LTE_EVENT && id == LTE_EVENT_DISCONNECTED) {
 		const struct lte_event_disconnected *event = data;
+		st = event->retry ? S_LOST : S_STOP;
+		if (event->had_ip) ui_reconnects++;
+		if (event->reason != LTE_UE_OK) ui_err(lte_ue_err_text(event->reason));
 		char next[32] = "no new sign-in";
 		if (event->retry) snprintf(next, sizeof(next), "next sign-in in %u ms", (unsigned)event->retry_in_ms);
 		ESP_LOGI(TAG, "%s: %s (stage %d, %u in a row without an address); %s",
@@ -75,14 +175,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 	} else if (base == LTE_EVENT && id == LTE_EVENT_STOPPED) {
 		xEventGroupClearBits(events, GOT_IP_BIT);
 		xEventGroupSetBits(events, STOPPED_BIT);
+		st = S_STOP;
 		ESP_LOGI(TAG, "LTE stopped");
 	}
 }
 
-static uint32_t now_ms(void)
-{
-	return (uint32_t)pdTICKS_TO_MS(xTaskGetTickCount());
-}
 
 /* true once the link has an address; false when the library stopped or none came in IP_WAIT_MS. */
 static bool wait_for_ip(void)
@@ -289,9 +386,11 @@ void app_main(void)
 
 	/* The SIM: the lab sends it over USB after every reset; a product calls lte_netif_set_sim(&sim) here. */
 	lab_console_start();
+	(void)ui_lcd_start(&ui_app);
 	if (!lte_netif_has_sim()) ESP_LOGI(TAG, "waiting for the SIM (scripts/load_sim.py)");
 	while (!lte_netif_has_sim()) vTaskDelay(pdMS_TO_TICKS(200));
 
+	st = S_SEARCH;
 	uint32_t t0 = now_ms();
 	const esp_err_t err = lte_netif_start(lte);
 	if (err != ESP_OK) {
@@ -337,9 +436,7 @@ static const char *sim_clear(void)
 
 static bool no_more(char **w, int n)
 {
-	(void)w;
-	(void)n;
-	return false;
+	return n > 0 && !strcmp(w[0], "ui") && ui_lcd_cmd(w, n);
 }
 
 static const struct lab_shell shell = {
