@@ -33,6 +33,9 @@ int esp_sdr_probe_hop_load(uint32_t slot, uint32_t mhz);
 /** A 16 MS/s burst with a hop started @p delay_us into it, at about sample *@p hop_sample. */
 int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, struct esp_sdr_rx_burst *burst,
 			      uint32_t *hop_sample);
+/** During later esp_sdr_probe_trig() calls, change the forced receive gain to index @p gain (82 at most) @p after_us into the
+ *  wait: the receiver's own noise then steps like a burst, at any frequency. Needs a fixed gain. -1: off. */
+void esp_sdr_probe_trig_step(int gain, uint32_t after_us);
 /** A 16 MS/s capture that waits up to @p wait_us (20000 at most) for hardware trigger @p source 1..7 (librftest's adctrig).
  *  @p config: the byte-lane selectors, as esp_sdr_probe_tap(); 0x0c2040 is I/Q.
  *  @p ring: bit 17 of the control word; @p pos: the engine's position register. 0 or -ETIMEDOUT if nothing fired. */

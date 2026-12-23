@@ -242,10 +242,21 @@ int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, str
 
 #define DUMP_POS_REG 0x60033d60U
 
+static int trig_step_gain = -1;
+static uint32_t trig_step_us;
+
+void esp_sdr_probe_trig_step(int gain, uint32_t after_us)
+{
+	trig_step_gain = gain;
+	trig_step_us = after_us;
+}
+
 int esp_sdr_probe_trig(uint32_t config, uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
 		       struct esp_sdr_rx_burst *burst, uint32_t *waited_us, uint32_t *pos)
 {
 	const uint32_t ctrl = DUMP_CTRL_16MSPS | FIELD_PREP(DUMP_CTRL_COUNT, count) | (ring ? BIT(17) : 0U) | source << 28 | delay << 20;
+	const uint32_t agc = REG_READ(AGC_FORCE_REG);
+	bool stepped = trig_step_gain < 0;
 	uint32_t usage, saved, t0;
 	int ret = 0;
 
@@ -264,11 +275,17 @@ int esp_sdr_probe_trig(uint32_t config, uint32_t source, uint32_t delay, bool ri
 	t0 = sdr_cycles32();
 	REG_WRITE(DUMP_CTRL_REG, ctrl | DUMP_CTRL_RUN);
 	while ((REG_READ(DUMP_CTRL_REG) & DUMP_CTRL_DONE) == 0U) {
-		if (sdr_cycles_to_us(sdr_cycles32() - t0) > wait_us) {
+		const uint32_t us = sdr_cycles_to_us(sdr_cycles32() - t0);
+		if (us > wait_us) {
 			ret = -ETIMEDOUT;
 			break;
 		}
+		if (!stepped && us >= trig_step_us) {
+			REG_WRITE(AGC_FORCE_REG, (agc & 0x00ffffffU) | (uint32_t)trig_step_gain << 24);
+			stepped = true;
+		}
 	}
+	if (trig_step_gain >= 0) REG_WRITE(AGC_FORCE_REG, agc);
 	*waited_us = sdr_cycles_to_us(sdr_cycles32() - t0);
 	*pos = REG_READ(DUMP_POS_REG);
 	esp_sdr_dump_disarm(saved);

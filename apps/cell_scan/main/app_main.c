@@ -137,7 +137,7 @@ static bool needs_radio(const char *c)
 	       !strcmp(c, "ab") || !strcmp(c, "words") || !strcmp(c, "beacons") || !strcmp(c, "hop") ||
 	       !strcmp(c, "diagbus") || !strcmp(c, "corr") || !strcmp(c, "settle") ||
 	       !strcmp(c, "sweep") || !strcmp(c, "levels") || !strcmp(c, "hopload") || !strcmp(c, "fall") || !strcmp(c, "packets") || !strcmp(c, "busy") || !strcmp(c, "trig") || !strcmp(c, "trigbits") ||
-	       !strcmp(c, "bursts") || !strcmp(c, "kinds") || !strcmp(c, "lag") || !strcmp(c, "notch");
+	       !strcmp(c, "bursts") || !strcmp(c, "kinds") || !strcmp(c, "lag") || !strcmp(c, "cp") || !strcmp(c, "step") || !strcmp(c, "lanes") || !strcmp(c, "notch");
 }
 
 static bool run(char **w, int n)
@@ -208,7 +208,7 @@ static void scan_task(void *arg)
 	if (rc == 0) rc = esp_sdr_set_freq_corr_ppb(ppb);
 	if (rc == 0) rc = esp_sdr_init();
 	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
-	if (rc == 0) rc = esp_sdr_rx_set_gain(40);
+	if (rc == 0) rc = esp_sdr_rx_set_gain(60); /* 40 missed every cell in a shielded box; in the open try "gain 40" */
 	if (rc == 0) rc = scan_init();
 	g_start_rc = rc;
 	ui_init();	/* after the radio and scan buffers: they need the internal RAM first */

@@ -583,6 +583,123 @@ static void kinds(uint32_t source, int tries)
 	free(d);
 }
 
+/* Is the signal here LTE or NR? Their symbols repeat their own end after 66.7 us (15 kHz carriers) or 33.3 us (30 kHz): a
+ * correlation of some 7% at just that lag, whatever the cell. Each value is the peak near the lag against the other lags. */
+static void cp(int captures)
+{
+	enum { count = 16380, span = 20, n = 2 * span + 1 };
+	static const int centre[3] = {1067, 533, 800};	/* 15 kHz, 30 kHz, and a lag that means nothing */
+	static const char *const name[3] = {"66.7 us", "33.3 us", "50 us (control)"};
+	float *re = calloc(3 * n, sizeof(float)), *im = calloc(3 * n, sizeof(float)), e = 0;
+	int8_t *x = heap_caps_malloc(2 * count, MALLOC_CAP_SPIRAM);
+
+	for (int c = 0; re && im && x && c < captures; c++) {
+		struct esp_sdr_rx_burst b;
+		int si = 0, sq = 0;
+		if (esp_sdr_probe_tap(IQ_LANES, ESP_SDR_RATE_16MSPS, count, &b) != 0) break;
+		for (int j = 0; j < count; j++) si += esp_sdr_rx_i(b.words[j]), sq += esp_sdr_rx_q(b.words[j]);
+		si /= count; sq /= count;
+		for (int j = 0; j < count; j++) {
+			const int i = esp_sdr_rx_i(b.words[j]) - si, q = esp_sdr_rx_q(b.words[j]) - sq;
+			x[2 * j] = (int8_t)(i > 127 ? 127 : i < -127 ? -127 : i); x[2 * j + 1] = (int8_t)(q > 127 ? 127 : q < -127 ? -127 : q);
+		}
+		const int m = count - 1100;
+		int32_t pw = 0;
+		for (int j = 0; j < 2 * m; j++) pw += x[j] * x[j];
+		e += pw;
+		for (int k = 0; k < 3 * n; k++) {
+			const int8_t *y = x + 2 * (centre[k / n] - span + k % n);
+			int32_t r = 0, i = 0;
+			for (int j = 0; j < 2 * m; j += 2) {
+				r += x[j] * y[j] + x[j + 1] * y[j + 1];
+				i += x[j] * y[j + 1] - x[j + 1] * y[j];
+			}
+			re[k] += r; im[k] += i;
+		}
+	}
+	if (re && im && x) {
+		P("cp: %lu MHz:", (unsigned long)esp_sdr_get_freq());
+		for (int s = 0; s < 3; s++) {
+			float best = 0, sum = 0;
+			int at = 0;
+			for (int k = 0; k < n; k++) {
+				const float v = hypotf(re[s * n + k], im[s * n + k]) / (e + 1);
+				sum += v;
+				if (v > best) best = v, at = k;
+			}
+			P(" %s: %.2f%% at %.2f us, others %.2f%%;", name[s], (double)(100 * best), (centre[s] - span + at) / 16.0,
+			  (double)(100 * (sum - best) / (n - 1)));
+		}
+		P("\n");
+	}
+	free(re); free(im); free(x);
+}
+
+/* An artificial burst: does trigger @p source fire when the gain goes from @p from to @p to 500 us into the wait? */
+static void step(uint32_t source, int from, int to, int tries)
+{
+	struct esp_sdr_rx_burst b;
+	uint32_t us, pos;
+	int before = 0, fast = 0, slow = 0, never = 0;
+
+	if (from < 0 || to < 0 || to > 82 || esp_sdr_rx_set_gain(from) != 0) { P("step: gains 0-82\n"); return; }
+	const float p0 = probe_power(4095);
+	esp_sdr_rx_set_gain(to);
+	const float p1 = probe_power(4095);
+	esp_sdr_rx_set_gain(from);
+	esp_sdr_probe_trig_step(to, 500);
+	for (int t = 0; t < tries; t++) {
+		/* waited_us includes the capture itself: 256 samples = 16 us */
+		const int rc = esp_sdr_probe_trig(IQ_LANES, source, 0, false, 256, 1500, &b, &us, &pos);
+		if (rc != 0 && rc != -ETIMEDOUT) { P("step: rc %d\n", rc); break; }
+		if (rc != 0) never++;
+		else if (us < 516) before++;
+		else if (us < 566) fast++;
+		else slow++;
+	}
+	esp_sdr_probe_trig_step(-1, 0);
+	P("step: source %lu at %lu MHz, gain %d>%d (%.0f>%.0f dB): before %d, within 50 us %d, later %d, never %d\n", (unsigned long)source,
+	  (unsigned long)esp_sdr_get_freq(), from, to, (double)(10 * log10f(p0 + .1f)), (double)(10 * log10f(p1 + .1f)), before, fast, slow, never);
+}
+
+/* Any four debug lanes side by side: which bits change, how often, and the usual gap between rises. */
+static void lanes(char **w, int captures)
+{
+	const uint32_t s[4] = {strtoul(w[0], NULL, 0) & 63, strtoul(w[1], NULL, 0) & 63, strtoul(w[2], NULL, 0) & 63, strtoul(w[3], NULL, 0) & 63};
+	static const int edge[] = {8, 24, 80, 240, 280, 800, 4000};	/* samples: .5 1.5 5 15 17.5 50 250 us */
+	int rises[32] = {0}, high[32] = {0}, gap[32][8] = {{0}}, all = 0;
+	int *const last = calloc(32, sizeof(int));
+
+	if (!last) return;
+	for (int c = 0; c < captures; c++) {
+		struct esp_sdr_rx_burst b;
+		if (esp_sdr_probe_tap(s[0] | s[1] << 6 | s[2] << 12 | s[3] << 18, ESP_SDR_RATE_16MSPS, 16380, &b) != 0) break;
+		for (int i = 0; i < 32; i++) last[i] = -1;
+		for (int j = 9; j < (int)b.count; j++, all++) {
+			const uint32_t v = b.words[j], up = v & ~b.words[j - 1];
+			if (v) for (int i = 0; i < 32; i++) high[i] += v >> i & 1;
+			for (int i = 0; up && i < 32; i++) {
+				if (!(up >> i & 1)) continue;
+				rises[i]++;
+				if (last[i] >= 0) {
+					int h = 0;
+					while (h < 7 && j - last[i] >= edge[h]) h++;
+					gap[i][h]++;
+				}
+				last[i] = j;
+			}
+		}
+	}
+	P("lanes: %.0f ms; per bit: rises, %% high, gaps <.5 <1.5 <5 <15 <17.5 <50 <250 more us\n", all / 16000.0);
+	for (int i = 0; i < 32; i++) {
+		if (!rises[i]) continue;
+		P("  lane %lu bit %d: %d, %.2f%%,", (unsigned long)s[i / 8], i % 8, rises[i], 100.0 * high[i] / all);
+		for (int h = 0; h < 8; h++) P(" %d", gap[i][h]);
+		P("\n");
+	}
+	free(last);
+}
+
 /* How long after a burst's power rises does trigger @p source fire? Ring captures, 1 us slices, fixed gain needed. A rise is
  * 10 dB over the floor after 8 us of quiet; the latest one before the trigger counts. */
 static void lag(uint32_t source, int tries)
@@ -768,6 +885,9 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "trig") && n == 5) trig((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]) != 0, atoi(w[4]));
 	else if (!strcmp(w[0], "trigbits") && n == 3) trigbits((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "kinds") && n == 3) kinds((uint32_t)atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "step") && n == 5) step((uint32_t)atoi(w[1]), atoi(w[2]), atoi(w[3]), atoi(w[4]));
+	else if (!strcmp(w[0], "lanes") && n == 6) lanes(w + 1, atoi(w[5]));
+	else if (!strcmp(w[0], "cp") && n == 2) cp(atoi(w[1]));
 	else if (!strcmp(w[0], "lag") && n == 3) lag((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "bursts") && n >= 2) bursts(atoi(w[1]), n > 2 ? (float)atof(w[2]) : 10);
 	else if (!strcmp(w[0], "notch") && n == 2) notch(atoi(w[1]));
