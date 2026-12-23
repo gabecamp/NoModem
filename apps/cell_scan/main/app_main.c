@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* cell_scan: receive only. Lists the LTE cells the board hears (scan.c) and measures the board's crystal against
  * them; console commands on the "scan" task (core 1). */
+#include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_system.h"
 
@@ -14,13 +16,14 @@
 #include "lab_shell.h"
 #include "lte_phy_internal.h"
 #include "scan.h"
+#include "ui.h"
 #include "sdr_os.h"
 
 #define SCAN_CORE 1
 #define P sdr_console_printf
 
 static const char build_stamp[] = LTE_BUILD_STAMP;
-static struct cell g_cells[SCAN_CELLS_MAX];
+static struct cell *g_cells;	/* SCAN_CELLS_MAX of them, in PSRAM: 5 KB less of the small internal heap (the PSS and decoder buffers need it) */
 static int g_n = -1;		/* cells of the last scan, -1: none yet */
 static bool g_stored;		/* the crystal value came from NVS */
 static int g_start_rc = -1;	/* scan_task's start: 0 once the radio and the scan buffers are up */
@@ -41,6 +44,7 @@ static void calibrate(void)
 	int which;
 	if (scan_xtal_measure(g_cells, g_n, &ppb, &which) != 0) return;
 	if (labs(ppb) > SCAN_XTAL_MAX_PPB) {
+		ui_error("xtal %ld ppb out of range", (long)ppb);
 		P("crystal: %ld ppb is beyond +-%d ppm: not used (check the board, or scan with `ppb` set near it)\n",
 		  (long)ppb, SCAN_XTAL_MAX_PPB / 1000);
 		return;
@@ -54,9 +58,11 @@ static void calibrate(void)
 		ppb = stored;
 	} else {
 		g_stored = board_xtal_store(ppb) == 0;
+		if (!g_stored) ui_error("xtal NOT stored (NVS error)");
 		P("%s\n", g_stored ? ", stored" : ", NOT stored (NVS error)");
 	}
 	(void)esp_sdr_set_freq_corr_ppb(ppb);
+	ui_xtal(ppb);
 }
 
 /* scan | scan <band> | scan <from MHz> <to MHz> */
@@ -83,9 +89,11 @@ static void cmd_scan(char **w, int n)
 		}
 		ranges = (const int32_t (*)[2])r, count = 1;
 	}
+	ui_state(UI_SCAN);
 	g_n = scan_run(ranges, count, g_stored ? 3 : CS_SHIFTS_WIDE, g_cells, SCAN_CELLS_MAX);
 	scan_print(g_cells, g_n);
 	calibrate();
+	ui_state(UI_IDLE);
 }
 
 /* xtal: show stored crystal; xtal set <ppb>: store and apply; xtal clear: forget it. */
@@ -105,6 +113,7 @@ static void cmd_xtal(char **w, int n)
 			P("xtal: NOT stored (NVS error)\n");
 		} else {
 			g_stored = true;
+			ui_xtal((int32_t)v);
 			(void)esp_sdr_set_freq_corr_ppb((int32_t)v);
 			P("xtal: %ld ppb (stored)\n", v);
 		}
@@ -133,15 +142,25 @@ static bool run(char **w, int n)
 	}
 	if (!strcmp(w[0], "scan") && n <= 3) cmd_scan(w, n);
 	else if (!strcmp(w[0], "lock") && (n == 2 || n == 3))
+	{
+		ui_state(UI_LOCK);
 		scan_lock(mhz_to_khz(w[1]), n == 3 ? atoi(w[2]) : -1, g_stored ? 3 : CS_SHIFTS_WIDE);
+		ui_state(UI_IDLE);
+	}
 	else if (!strcmp(w[0], "xtal")) cmd_xtal(w, n);
-	else if (!strcmp(w[0], "selftest")) scan_selftest();
+	else if (!strcmp(w[0], "selftest")) {
+		ui_state(UI_SELFTEST);
+		scan_selftest();
+		ui_state(UI_IDLE);
+	}
 	else if (!strcmp(w[0], "diag") && n == 2) { /* one raster point, every step printed; the crystal is not stored */
 		const int32_t k = mhz_to_khz(w[1]), r[1][2] = {{k, k}};
+		ui_state(UI_SCAN);
 		scan_diag = 1;
 		P("diag: ppb %ld\n", (long)esp_sdr_get_freq_corr_ppb());
 		g_n = scan_run(r, 1, CS_SHIFTS_WIDE, g_cells, SCAN_CELLS_MAX);
 		scan_diag = 0;
+		ui_state(UI_IDLE);
 		scan_print(g_cells, g_n);
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
@@ -167,13 +186,17 @@ static void scan_task(void *arg)
 	int32_t ppb = 0;
 	g_stored = board_xtal_load(&ppb) == 0;
 	/* The decoders' 27 KB work arena first, while the internal heap is still in one piece. */
-	int rc = pusch_arena_init();
+	g_cells = heap_caps_calloc(SCAN_CELLS_MAX, sizeof(*g_cells), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	int rc = g_cells ? pusch_arena_init() : -ENOMEM;
 	if (rc == 0) rc = esp_sdr_set_freq_corr_ppb(ppb);
 	if (rc == 0) rc = esp_sdr_init();
 	if (rc == 0) rc = esp_sdr_rx_set_lpf(0);
 	if (rc == 0) rc = esp_sdr_rx_set_gain(40);
 	if (rc == 0) rc = scan_init();
 	g_start_rc = rc;
+	ui_init();	/* after the radio and scan buffers: they need the internal RAM first */
+	if (g_stored) ui_xtal(ppb);
+	if (rc != 0) ui_error("start failed (%d)", rc);
 	if (rc != 0) P("cell_scan: start failed (%d)\n", rc);
 	else P("cell_scan: ready; crystal %ld ppb (%s). Commands: scan [band | from to], lock <MHz> [PCI], "
 	       "xtal [set <ppb> | clear], selftest, diag <MHz>\n", (long)ppb, g_stored ? "stored" : "not measured yet");

@@ -4,4 +4,58 @@ menu "cell_scan"
         default y
         help
             Marks a receive-only image (scripts/lab/fly.sh SCAN=1 flies it without the lab cell or a SIM).
+
+    config CELL_SCAN_UI
+        bool "Status display on an SPI ST7789 screen (ui.c)"
+        default y
+        help
+            A low-priority task on core 0 draws the scan's state, progress, cells, crystal and errors on a small
+            LCD; the BOOT button starts a scan (tap) or locks the strongest cell (hold). Without a panel the
+            start logs "ui: panel init failed" and the scan runs as before. Pin defaults: Waveshare
+            ESP32-S3-LCD-1.47B (172x320 ST7789, used sideways).
+
+    config CELL_SCAN_UI_MOSI
+        int "LCD MOSI GPIO"
+        depends on CELL_SCAN_UI
+        default 45
+    config CELL_SCAN_UI_SCLK
+        int "LCD SCLK GPIO"
+        depends on CELL_SCAN_UI
+        default 40
+    config CELL_SCAN_UI_CS
+        int "LCD CS GPIO"
+        depends on CELL_SCAN_UI
+        default 42
+    config CELL_SCAN_UI_DC
+        int "LCD DC GPIO"
+        depends on CELL_SCAN_UI
+        default 41
+    config CELL_SCAN_UI_RST
+        int "LCD reset GPIO"
+        depends on CELL_SCAN_UI
+        default 39
+    config CELL_SCAN_UI_BL
+        int "LCD backlight GPIO"
+        depends on CELL_SCAN_UI
+        default 46
+    config CELL_SCAN_UI_BUTTON
+        int "Button GPIO (active low)"
+        depends on CELL_SCAN_UI
+        default 0
+    config CELL_SCAN_UI_INVERT
+        int "Invert panel colours (1 for IPS panels such as this one)"
+        depends on CELL_SCAN_UI
+        default 1
+    config CELL_SCAN_UI_BGR
+        int "Panel colour order is BGR (1) instead of RGB (0)"
+        depends on CELL_SCAN_UI
+        default 0
+    config CELL_SCAN_UI_MIRROR_X
+        int "Mirror X after the 90 degree turn (0/1)"
+        depends on CELL_SCAN_UI
+        default 1
+    config CELL_SCAN_UI_MIRROR_Y
+        int "Mirror Y after the 90 degree turn (0/1)"
+        depends on CELL_SCAN_UI
+        default 0
 endmenu

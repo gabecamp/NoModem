@@ -14,3 +14,9 @@ CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_IGNORE_NOTFOUND=y
 CONFIG_SPIRAM_USE_CAPS_ALLOC=y
+# The screen UI (main/ui.c) drives an SPI LCD through GDMA. Their IRAM-resident ISR and control code would come out of the
+# small internal heap the scan needs (pss_init: two 24 KB blocks); the LCD does not need to run while flash is busy.
+CONFIG_SPI_MASTER_ISR_IN_IRAM=n
+CONFIG_GDMA_CTRL_FUNC_IN_IRAM=n
+# app_main only starts the scan task and returns: the default 3.5 KB main stack is internal heap the screen UI needs.
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=2048

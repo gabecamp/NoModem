@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "esp_heap_caps.h"
 #include "esp_timer.h"
 
 #include <esp_sdr/dl_decode.h>
@@ -15,6 +14,7 @@
 
 #include "lte_phy_internal.h"
 #include "scan.h"
+#include "ui.h"
 #include "candidates.h"
 #include "lte20.h"
 #include "sdr_os.h"
@@ -370,6 +370,10 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 	const int64_t t = esp_timer_get_time();
 	int n = 0, points = 0, unreachable = 0, uncaptured = 0;
 	bool stopped = false;
+	int total = 0;
+	for (int r = 0; r < nranges; r++) total += (ranges[r][1] - ranges[r][0]) / 100 + 1;
+	ui_cells_clear();
+	ui_progress(ranges[0][0], 0, total);
 	while (sdr_console_getc() >= 0) { /* what is left of the command line */
 	}
 	for (int r = 0; r < nranges && !stopped; r++) {
@@ -377,6 +381,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 		  (long)(ranges[r][1] / 1000), (long)(ranges[r][1] % 1000 / 100));
 		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1]; khz += 100, points++) {
 			if ((stopped = scan_stop(khz, n, max))) break;
+			ui_progress(khz, points, total);
 			if (tune_khz(khz) != 0) {
 				unreachable++;
 				continue;
@@ -396,6 +401,7 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 				if (found[i].weak && !found[i].nprb) continue; /* not confirmed by a MIB */
 				const bool again = j < n;
 				out[j] = found[i];
+				ui_cell(&out[j]);
 				P("scan: cell at %ld.%ld MHz PCI %d%s\n", (long)(khz / 1000), (long)(khz % 1000 / 100),
 				  found[i].pci, found[i].nprb ? "" : " (no MIB)");
 				if (found[i].xtal_ok && labs(found[i].ppb) <= SCAN_XTAL_MAX_PPB && shifts > 3) { /* the crystal is known now: a narrower search */
@@ -408,10 +414,15 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 			if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 		}
 	}
+	if (n >= max) ui_error("cell table full (%d cells)", max);
 	qsort(out, (size_t)n, sizeof(*out), by_khz);
 	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", points, unreachable, n,
 	  (double)(esp_timer_get_time() - t) / 1e6);
-	if (uncaptured) P("scan: %d points not searched: the radio returned no capture there\n", uncaptured);
+	if (uncaptured) {
+		P("scan: %d points not searched: the radio returned no capture there\n", uncaptured);
+		ui_error("%d points: radio gave no capture", uncaptured);
+	}
+	ui_progress(ranges[nranges - 1][1], stopped ? points : total, total);
 	return n;
 }
 
@@ -464,10 +475,12 @@ void scan_lock(int32_t khz, int pci, int shifts)
 		for (int i = 0; i < n; i++)
 			if ((pci < 0 || f[i].pci == pci) && (b < 0 || f[i].signal_db > f[b].signal_db)) b = i;
 		if (b < 0) {
+			ui_lock(pci, 0, 0, false);
 			P("lock: no cell%s\n", pci < 0 ? "" : " with this PCI");
 		} else if (!real_cell(&f[b])) {
 			P("lock: PCI %3d here is an image of a cell 16, 32 or 48 MHz away\n", f[b].pci);
 		} else {
+			ui_lock(f[b].pci, f[b].signal_db, f[b].snr_db, true);
 			char bar[21];
 			const int k = (int)fmaxf(0.0f, fminf(20.0f, f[b].snr_db));
 			memset(bar, '#', (size_t)k);
@@ -582,6 +595,7 @@ void scan_selftest(void)
 		pss_search(g_x0, n0, CS_SHIFTS_WIDE, &h);
 		phantoms += cs_identify(g_x0, n0, g_x1, n1, h.cand[h.best], &id) != 0;
 	}
+	ui_selftest(cases, bad, phantoms);
 	P("selftest: %d cells, %d wrong; noise only: %d phantoms of 10; per burst: search %lld ms, identify %lld ms\n",
 	  cases, bad, phantoms, (long long)(search_us / cases / 1000), (long long)(ident_us / cases / 1000));
 }
