@@ -23,6 +23,7 @@ void ui_lock(int pci, float signal_db, float snr_db, bool found);	/* one signal-
 void ui_xtal(int32_t ppb);			/* the crystal value in use */
 void ui_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void ui_selftest(int cells, int wrong, int phantoms);
+bool ui_cmd(char **w, int n);			/* console `ui ...` (panel tuning, `ui test`): true if handled */
 #else
 static inline void ui_init(void) {}
 static inline void ui_state(enum ui_state s) { (void)s; }
@@ -33,6 +34,7 @@ static inline void ui_lock(int pci, float signal_db, float snr_db, bool found) {
 static inline void ui_xtal(int32_t ppb) { (void)ppb; }
 static inline void ui_error(const char *fmt, ...) { (void)fmt; }
 static inline void ui_selftest(int cells, int wrong, int phantoms) { (void)cells; (void)wrong; (void)phantoms; }
+static inline bool ui_cmd(char **w, int n) { (void)w; (void)n; return false; }
 #endif
 
 #endif /* UI_H_ */

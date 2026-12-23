@@ -42,14 +42,16 @@
 #define UI_CORE 0
 #define UI_CELLS 8	/* cells kept (strongest first), 5 are shown */
 #define ROWS_CELLS 5
-#define COLS 53		/* 320 / 6 */
-#define LONG_PRESS_MS 800
+#define XM 4		/* left and right text margin, pixels */
+#define COLMAX 40
+#define HOLD_MS 800	/* hold: scan 1 or stop */
+#define LOCK_MS 2500	/* long hold: lock the strongest cell */
 
 /* Colours: near-black, Division Orange, teal, magenta (RGB565, sent high byte first). */
 #define RGB(r, g, b) __builtin_bswap16((uint16_t)((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))
 enum { A_BG, A_TXT, A_DIM, A_ORG, A_TEAL, A_MAG };
 static const uint16_t pal[] = {
-	[A_BG] = RGB(0x0A, 0x0A, 0x0C), [A_TXT] = RGB(0xD2, 0xD2, 0xD8), [A_DIM] = RGB(0x6C, 0x6C, 0x78),
+	[A_BG] = RGB(0x08, 0x08, 0x0A), [A_TXT] = RGB(0xD2, 0xD2, 0xD8), [A_DIM] = RGB(0x6C, 0x6C, 0x78),
 	[A_ORG] = RGB(0xFF, 0x7F, 0x00), [A_TEAL] = RGB(0x1F, 0xD1, 0xC4), [A_MAG] = RGB(0xE8, 0x3C, 0xC8),
 };
 
@@ -217,7 +219,7 @@ int __wrap_sdr_console_getc(void) /* link flag --wrap=sdr_console_getc (CMakeLis
 static esp_lcd_panel_handle_t panel;
 static SemaphoreHandle_t dma_done;
 #define BAND 8	/* rows per DMA transfer: the strip is 5 KB, which fits the heap the scan leaves */
-static uint16_t *strip;	/* LCD_W x BAND pixels, DMA-capable internal RAM */
+static uint16_t *strip;	/* LCD_W x BAND pixels, DMA-capable internal RAM; every strip is written in full before it is sent */
 
 static bool on_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t *ev, void *ctx)
 {
@@ -225,6 +227,19 @@ static bool on_done(esp_lcd_panel_io_handle_t io, esp_lcd_panel_io_event_data_t 
 	(void)io, (void)ev, (void)ctx;
 	xSemaphoreGiveFromISR(dma_done, &woken);
 	return woken == pdTRUE;
+}
+
+/* Panel orientation and colour switches: the Kconfig values at start, changeable at run time (`ui inv|bgr|mx|my 0|1`). */
+static int opt_inv = CONFIG_CELL_SCAN_UI_INVERT, opt_bgr = CONFIG_CELL_SCAN_UI_BGR;
+static int opt_mx = CONFIG_CELL_SCAN_UI_MIRROR_X, opt_my = CONFIG_CELL_SCAN_UI_MIRROR_Y;
+static int opt_gx = 0, opt_gy = 34;	/* gap: the visible window inside the controller's 240 x 320 memory (landscape) */
+
+static void panel_apply(void)
+{
+	(void)esp_lcd_panel_invert_color(panel, opt_inv);
+	(void)esp_lcd_panel_swap_xy(panel, true);
+	(void)esp_lcd_panel_mirror(panel, opt_mx, opt_my);
+	(void)esp_lcd_panel_set_gap(panel, opt_gx, opt_gy);
 }
 
 static int panel_init(void)
@@ -235,148 +250,167 @@ static int panel_init(void)
 	if (e != ESP_OK) return e;
 	esp_lcd_panel_io_handle_t io;
 	const esp_lcd_panel_io_spi_config_t ioc = {.cs_gpio_num = PIN_CS, .dc_gpio_num = PIN_DC, .spi_mode = 0,
-						   .pclk_hz = 40 * 1000 * 1000, .trans_queue_depth = 2,
+						   .pclk_hz = CONFIG_CELL_SCAN_UI_SPI_MHZ * 1000 * 1000, .trans_queue_depth = 2,
 						   .on_color_trans_done = on_done, .lcd_cmd_bits = 8, .lcd_param_bits = 8};
 	e = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)LCD_HOST, &ioc, &io);
 	if (e != ESP_OK) return e;
-	const esp_lcd_panel_dev_config_t pc = {.rgb_ele_order = CONFIG_CELL_SCAN_UI_BGR ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB,
+	const esp_lcd_panel_dev_config_t pc = {.rgb_ele_order = opt_bgr ? LCD_RGB_ELEMENT_ORDER_BGR : LCD_RGB_ELEMENT_ORDER_RGB,
 					       .bits_per_pixel = 16, .reset_gpio_num = PIN_RST};
 	e = esp_lcd_new_panel_st7789(io, &pc, &panel);
 	if (e != ESP_OK) return e;
 	(void)esp_lcd_panel_reset(panel);
 	(void)esp_lcd_panel_init(panel);
-	(void)esp_lcd_panel_invert_color(panel, CONFIG_CELL_SCAN_UI_INVERT);
-	(void)esp_lcd_panel_swap_xy(panel, true);
-	(void)esp_lcd_panel_mirror(panel, CONFIG_CELL_SCAN_UI_MIRROR_X, CONFIG_CELL_SCAN_UI_MIRROR_Y);
-	(void)esp_lcd_panel_set_gap(panel, 0, 34); /* 172 of the controller's 240 columns, centred */
+	panel_apply();
 	(void)esp_lcd_panel_disp_on_off(panel, true);
 	return ESP_OK;
 }
 
+/* One text line: a string with a colour per character, at scale 2 (12 x 16 px cells) or 3 (18 x 24). */
 struct line {
 	uint16_t y, h;
 	uint8_t scale;
-	char t[COLS + 1];
-	uint8_t a[COLS + 1];
+	char t[COLMAX + 1];
+	uint8_t a[COLMAX + 1];
 };
-enum { L_TITLE, L_FREQ, L_BAR, L_HEAD, L_CELL0, L_SUM = L_CELL0 + ROWS_CELLS, L_XTAL, L_ERR, L_UP, NLINES };
+#define NLINES 14
 static struct line *cur, *shown;
+static int nl, cy;		/* lines built so far, next free pixel row */
 
+static int cols(const struct line *l) { return (LCD_W - 2 * XM) / (6 * l->scale); }
 
-static void set_geometry(void)
+/* Next line at scale s (0: a blank filler of s pixels). */
+static struct line *add(int s, int pad)
 {
-	static const struct { uint16_t y, h; uint8_t s; } geo[NLINES] = {
-		[L_TITLE] = {2, 16, 2}, [L_FREQ] = {20, 16, 2}, [L_BAR] = {40, 10, 1}, [L_HEAD] = {56, 10, 1},
-		[L_SUM] = {118, 10, 1}, [L_XTAL] = {130, 10, 1}, [L_ERR] = {142, 10, 1}, [L_UP] = {154, 10, 1},
-	};
-	for (int i = 0; i < NLINES; i++) {
-		const int k = i >= L_CELL0 && i < L_SUM ? L_HEAD : i;
-		cur[i].y = i >= L_CELL0 && i < L_SUM ? (uint16_t)(66 + 10 * (i - L_CELL0)) : geo[k].y;
-		cur[i].h = geo[k].h, cur[i].scale = geo[k].s;
-	}
+	struct line *l = &cur[nl++];
+	memset(l, 0, sizeof(*l));
+	l->scale = (uint8_t)(s ? s : 1);
+	l->h = (uint16_t)(s ? 8 * s : pad);
+	l->y = (uint16_t)cy;
+	cy += l->h + (s ? 2 : 0);
+	memset(l->t, ' ', COLMAX);
+	memset(l->a, A_DIM, COLMAX);
+	return l;
 }
 
-static void clear_line(struct line *l) { memset(l->t, ' ', COLS), l->t[COLS] = 0, memset(l->a, A_DIM, sizeof(l->a)); }
-
-/* Write printf text at column col (or right-aligned ending at -col when col < 0) with one colour. */
+/* printf text at column col, or right-aligned to end at the last column when col < 0, in one colour. */
 static void put(struct line *l, int col, uint8_t attr, const char *fmt, ...)
 {
-	char t[COLS + 1];
+	char t[COLMAX + 1];
 	va_list ap;
 	va_start(ap, fmt);
 	vsnprintf(t, sizeof(t), fmt, ap);
 	va_end(ap);
-	const int max = COLS / l->scale, n = (int)strlen(t);
-	if (col < 0) col = max + col - n + 1;
+	const int max = cols(l), n = (int)strlen(t);
+	if (col < 0) col = max - n;
 	for (int i = 0; i < n && col + i < max; i++)
 		if (col + i >= 0) l->t[col + i] = t[i], l->a[col + i] = attr;
 }
 
+#define NVIEWS 3
+static int view;	/* 0 status, 1 cells, 2 system */
+
 static void build(const struct data *d, uint32_t up_s)
 {
-	static const char *const names[] = {"IDLE", "SCANNING", "LOCK", "SELFTEST"};
+	static const char *const names[] = {"IDLE", "SCAN", "LOCK", "TEST"};
 	static const uint8_t colours[] = {A_DIM, A_ORG, A_MAG, A_TEAL};
-	for (int i = 0; i < NLINES; i++) clear_line(&cur[i]);
-
-	put(&cur[L_TITLE], 0, A_ORG, "NOMODEM");
-	put(&cur[L_TITLE], -1, colours[d->state], "%s", names[d->state]);
-
-	if (d->khz) {
-		const int band = scan_band(d->khz);
-		put(&cur[L_FREQ], 0, A_TXT, "%4ld.%ld", (long)(d->khz / 1000), (long)(d->khz % 1000 / 100));
-		put(&cur[L_FREQ], 7, A_DIM, "MHz");
-		if (band) put(&cur[L_FREQ], 11, A_ORG, "BAND %d", band);
-	} else {
-		put(&cur[L_FREQ], 0, A_DIM, "---- MHz");
-	}
-
-	{ /* progress bar: scan = raster points done, lock = SNR 0..20 dB */
-		const int bar = 36;
-		int fill = 0, pct = 0;
-		if (d->state == UI_LOCK) {
-			pct = d->lock_found ? (int)(d->lock_snr < 0 ? 0 : d->lock_snr > 20 ? 20 : d->lock_snr) * 5 : 0;
-			fill = pct * bar / 100;
-		} else if (d->total > 0) {
-			pct = (int)((int64_t)d->done * 100 / d->total);
-			fill = (int)((int64_t)d->done * bar / d->total);
+	struct line *l;
+	nl = 0, cy = 0;
+	add(0, 3);
+	if (view == 0) {
+		l = add(3, 0);
+		put(l, 0, A_ORG, "NOMODEM");
+		put(l, -1, colours[d->state], "%s", names[d->state]);
+		l = add(3, 0);
+		if (d->khz) {
+			const int band = scan_band(d->khz);
+			put(l, 0, A_TXT, "%ld.%ld", (long)(d->khz / 1000), (long)(d->khz % 1000 / 100));
+			if (band) put(l, -1, A_ORG, "B%d", band);
+		} else {
+			put(l, 0, A_DIM, "--- MHz");
 		}
-		const uint8_t c = d->state == UI_LOCK ? A_MAG : A_ORG;
-		put(&cur[L_BAR], 0, A_DIM, "%s", d->state == UI_LOCK ? "SNR " : d->state == UI_SELFTEST ? "TEST" : "SCAN");
-		for (int i = 0; i < bar; i++) put(&cur[L_BAR], 5 + i, i < fill ? c : A_DIM, "%c", i < fill ? 1 : 2);
-		put(&cur[L_BAR], 42, A_TXT, "%3d%%", pct);
-	}
-
-	if (d->state == UI_LOCK) {
-		if (d->lock_found)
-			put(&cur[L_HEAD], 0, A_MAG, "PCI %d   signal %.1f dB   SNR %.1f dB", d->lock_pci, d->lock_sig, d->lock_snr);
+		l = add(2, 0);	/* progress: scan = raster points done, lock = SNR 0..20 dB */
+		{
+			const int bar = 18;
+			int fill = 0, pct = 0;
+			if (d->state == UI_LOCK) {
+				pct = d->lock_found ? (int)(d->lock_snr < 0 ? 0 : d->lock_snr > 20 ? 20 : d->lock_snr) * 5 : 0;
+				fill = pct * bar / 100;
+			} else if (d->total > 0) {
+				pct = (int)((int64_t)d->done * 100 / d->total);
+				fill = (int)((int64_t)d->done * bar / d->total);
+			}
+			for (int i = 0; i < bar; i++) put(l, i, i < fill ? (d->state == UI_LOCK ? A_MAG : A_ORG) : A_DIM, "%c", i < fill ? 1 : 2);
+			put(l, -1, A_TXT, "%3d%%", pct);
+		}
+		l = add(2, 0);
+		if (d->state == UI_LOCK && d->lock_found)
+			put(l, 0, A_MAG, "PCI %d  %.0fdB  SNR %.0f", d->lock_pci, d->lock_sig, d->lock_snr);
+		else if (d->state == UI_SELFTEST)
+			put(l, 0, A_TEAL, "selftest running");
+		else if (d->st_done)
+			put(l, 0, d->st_wrong ? A_MAG : A_TEAL, "test %d, %d wrong", d->st_cells, d->st_wrong);
 		else
-			put(&cur[L_HEAD], 0, A_DIM, "no cell heard");
-	} else {
-		put(&cur[L_HEAD], 0, A_DIM, "   MHz B   PCI    SIG   SNR  PLMN");
-	}
-	for (int i = 0; i < ROWS_CELLS; i++) {
-		struct line *l = &cur[L_CELL0 + i];
-		if (i >= d->ncells) {
-			if (i == 0 && d->state != UI_LOCK) put(l, 0, A_DIM, "%s", d->state == UI_SCAN ? "searching..." : "no cells yet: tap BOOT");
-			continue;
+			put(l, 0, A_TEAL, "%d cell%s found", d->ncells, d->ncells == 1 ? "" : "s");
+		l = add(2, 0);
+		put(l, 0, A_DIM, "up %02lu:%02lu:%02lu", (unsigned long)(up_s / 3600), (unsigned long)(up_s / 60 % 60), (unsigned long)(up_s % 60));
+		put(l, -1, A_DIM, "1/%d", NVIEWS);
+		l = add(2, 0);
+		put(l, 0, A_DIM, "BOOT tap=page hold=scan");
+	} else if (view == 1) {
+		l = add(2, 0);
+		put(l, 0, A_ORG, "STRONGEST CELLS");
+		put(l, -1, A_DIM, "2/%d", NVIEWS);
+		if (d->ncells == 0) {
+			l = add(2, 0);
+			put(l, 0, A_DIM, "none yet");
 		}
-		const struct row *r = &d->cell[i];
-		const uint8_t c = i == 0 ? A_TEAL : A_TXT;
-		put(l, 0, c, "%6.1f", (double)r->khz / 1000.0);
-		put(l, 7, A_ORG, "B%-2d", r->band);
-		put(l, 11, c, "%4d", r->pci);
-		put(l, 16, r->sig > -20 ? c : A_DIM, "%6.1f", (double)r->sig);
-		put(l, 23, r->snr < 3 ? A_MAG : c, "%5.1f", (double)r->snr);
-		put(l, 30, c, "%s", r->plmn);
+		for (int i = 0; i < 3 && i < d->ncells; i++) {
+			const struct row *r = &d->cell[i];
+			l = add(2, 0);
+			put(l, 0, i == 0 ? A_TEAL : A_TXT, "%d %.1f", i + 1, (double)r->khz / 1000.0);
+			put(l, -1, A_ORG, "B%d P%d", r->band, r->pci);
+			l = add(2, 0);
+			put(l, 2, r->snr < 3 ? A_MAG : A_TXT, "%.0fdB snr %.0f", (double)r->sig, (double)r->snr);
+			put(l, -1, A_DIM, "%s", r->plmn);
+		}
+	} else {
+		l = add(2, 0);
+		put(l, 0, A_ORG, "SYSTEM");
+		put(l, -1, A_DIM, "3/%d", NVIEWS);
+		l = add(2, 0);
+		if (d->have_ppb) put(l, 0, A_TEAL, "xtal %+ld ppb", (long)d->ppb);
+		else put(l, 0, A_DIM, "xtal not measured");
+		l = add(2, 0);
+		put(l, 0, d->err[0] ? A_MAG : A_DIM, "%s", d->err[0] ? "last error" : "no errors");
+		if (d->err[0]) {
+			char t[COLMAX + 1];
+			l = add(2, 0);
+			snprintf(t, sizeof(t), "%.*s", cols(l), d->err);
+			put(l, 0, A_MAG, "%s", t);
+			if (strlen(d->err) > (size_t)cols(l)) {
+				l = add(2, 0);
+				snprintf(t, sizeof(t), "%.*s", cols(l), d->err + cols(l));
+				put(l, 0, A_MAG, "%s", t);
+			}
+		}
+		l = add(2, 0);
+		if (d->st_done) put(l, 0, d->st_wrong ? A_MAG : A_TEAL, "test %d, %d wrong", d->st_cells, d->st_wrong);
+		l = add(2, 0);
+		put(l, 0, A_DIM, "hold 2.5s = lock");
 	}
-
-	if (d->state == UI_SELFTEST)
-		put(&cur[L_SUM], 0, A_TEAL, "selftest running...");
-	else if (d->st_done)
-		put(&cur[L_SUM], 0, d->st_wrong ? A_MAG : A_TEAL, "selftest %d cells, %d wrong, %d phantoms", d->st_cells,
-		    d->st_wrong, d->st_phantoms);
-	else
-		put(&cur[L_SUM], 0, A_TEAL, "%d cell%s", d->ncells, d->ncells == 1 ? "" : "s");
-	if (d->ncells > ROWS_CELLS) put(&cur[L_SUM], -1, A_DIM, "+%d more", d->ncells - ROWS_CELLS);
-
-	if (d->have_ppb) put(&cur[L_XTAL], 0, A_TEAL, "xtal %+ld ppb", (long)d->ppb);
-	else put(&cur[L_XTAL], 0, A_DIM, "xtal not measured");
-
-	if (d->err[0]) put(&cur[L_ERR], 0, A_MAG, "err: %s", d->err);
-	else put(&cur[L_ERR], 0, A_DIM, "err: none");
-
-	put(&cur[L_UP], 0, A_DIM, "up %02lu:%02lu:%02lu", (unsigned long)(up_s / 3600), (unsigned long)(up_s / 60 % 60), (unsigned long)(up_s % 60));
-	put(&cur[L_UP], -1, A_DIM, "BOOT tap scan 1, hold lock");
+	if (cy < LCD_H) add(0, LCD_H - cy);	/* blank filler to the bottom edge */
+	for (; nl < NLINES; nl++) memset(&cur[nl], 0, sizeof(cur[nl]));
 }
 
-/* Rows r0 .. r0+rows-1 of the line (rows <= BAND). */
+/* Rows r0 .. r0+rows-1 of the line, every pixel of the strip written (background first). */
 static void render(const struct line *l, int r0, int rows)
 {
 	const uint16_t bg = pal[A_BG];
 	const int s = l->scale, yo = (l->h - 7 * s) / 2;
 	for (int i = 0; i < LCD_W * rows; i++) strip[i] = bg;
-	for (int ci = 0; ci < COLS / s; ci++) {
+	for (int ci = 0; ci < cols(l); ci++) {
 		const uint8_t ch = (uint8_t)l->t[ci];
+		if (ch == ' ') continue;
 		const uint16_t fg = pal[l->a[ci]];
 		for (int cx = 0; cx < 5; cx++)
 			for (int ry = 0; ry < 7; ry++) {
@@ -389,39 +423,104 @@ static void render(const struct line *l, int r0, int rows)
 				for (int dy = 0; dy < s; dy++) {
 					const int row = yo + ry * s + dy - r0;
 					if (row < 0 || row >= rows) continue;
-					for (int dx = 0; dx < s; dx++) strip[row * LCD_W + ci * 6 * s + cx * s + dx] = fg;
+					for (int dx = 0; dx < s; dx++) strip[row * LCD_W + XM + ci * 6 * s + cx * s + dx] = fg;
 				}
 			}
 	}
 }
 
+static bool push(int y, int rows)
+{
+	xSemaphoreTake(dma_done, portMAX_DELAY);	/* the last strip has left the buffer */
+	const bool ok = esp_lcd_panel_draw_bitmap(panel, 0, y, LCD_W, y + rows, strip) == ESP_OK;
+	if (!ok) xSemaphoreGive(dma_done);
+	return ok;
+}
+
 static void flush(void)
 {
 	for (int i = 0; i < NLINES; i++) {
-		if (!memcmp(&cur[i], &shown[i], sizeof(cur[i]))) continue;
+		if (!cur[i].h || !memcmp(&cur[i], &shown[i], sizeof(cur[i]))) continue;
 		bool ok = true;
 		for (int r0 = 0; r0 < cur[i].h && ok; r0 += BAND) {
 			const int rows = cur[i].h - r0 < BAND ? cur[i].h - r0 : BAND;
-			xSemaphoreTake(dma_done, portMAX_DELAY);	/* the last strip has left the buffer */
+			xSemaphoreTake(dma_done, portMAX_DELAY);
+			xSemaphoreGive(dma_done);	/* (render only after the previous strip is out) */
 			render(&cur[i], r0, rows);
-			ok = esp_lcd_panel_draw_bitmap(panel, 0, cur[i].y + r0, LCD_W, cur[i].y + r0 + rows, strip) == ESP_OK;
-			if (!ok) xSemaphoreGive(dma_done);
+			ok = push(cur[i].y + r0, rows);
 		}
 		if (ok) shown[i] = cur[i];
 	}
 }
 
-/* BOOT button: tap = scan band 1 (or stop what runs), hold = lock the strongest cell found. */
+static void redraw_all(void) { for (int i = 0; i < NLINES; i++) memset(&shown[i], 0xFF, sizeof(shown[i])); }
+
+/* `ui test`: full-screen red, green, blue, white, black, then a 1 px white frame, 1.5 s each (fills the panel, not just the text area). */
+static volatile bool test_req;
+static void fill_test(void)
+{
+	static const uint16_t col[] = {RGB(255, 0, 0), RGB(0, 255, 0), RGB(0, 0, 255), RGB(255, 255, 255), RGB(0, 0, 0), RGB(0, 0, 0)};
+	for (int c = 0; c < 6; c++) {
+		for (int y = 0; y < LCD_H; y += BAND) {
+			const int rows = LCD_H - y < BAND ? LCD_H - y : BAND;
+			xSemaphoreTake(dma_done, portMAX_DELAY);
+			xSemaphoreGive(dma_done);	/* the previous strip is out */
+			for (int i = 0; i < LCD_W * rows; i++) strip[i] = col[c];
+			if (c == 5) {
+				const uint16_t w = RGB(255, 255, 255);
+				for (int r = 0; r < rows; r++) strip[r * LCD_W] = w, strip[r * LCD_W + LCD_W - 1] = w;
+				if (y == 0) for (int x = 0; x < LCD_W; x++) strip[x] = w;
+				if (y + rows == LCD_H) for (int x = 0; x < LCD_W; x++) strip[(rows - 1) * LCD_W + x] = w;
+			}
+			push(y, rows);
+		}
+		vTaskDelay(pdMS_TO_TICKS(1500));
+	}
+	redraw_all();
+}
+
+/* `ui` console commands (run from the scan task): inv|bgr|mx|my|gx|gy <n>, test. */
+static volatile bool cfg_req;
+bool ui_cmd(char **w, int n)
+{
+	if (!g_up) return false;
+	if (n == 2 && !strcmp(w[1], "test")) test_req = true;
+	else if (n == 3) {
+		const int v = atoi(w[2]);
+		if (!strcmp(w[1], "inv")) opt_inv = v;
+		else if (!strcmp(w[1], "bgr")) opt_bgr = v;
+		else if (!strcmp(w[1], "mx")) opt_mx = v;
+		else if (!strcmp(w[1], "my")) opt_my = v;
+		else if (!strcmp(w[1], "gx")) opt_gx = v;
+		else if (!strcmp(w[1], "gy")) opt_gy = v;
+		else return false;
+		cfg_req = true;
+	} else if (n == 1) {
+		P("ui: inv %d bgr %d mx %d my %d gap %d,%d view %d spi %d MHz\n", opt_inv, opt_bgr, opt_mx, opt_my, opt_gx, opt_gy, view,
+		  CONFIG_CELL_SCAN_UI_SPI_MHZ);
+	} else return false;
+	return true;
+}
+
+/* BOOT button: tap = next page, hold 0.8 s = scan band 1 (or stop what runs), hold 2.5 s = lock the strongest cell found. */
 static void button(const struct data *d, int64_t now_ms)
 {
-	static bool down, fired;
+	static bool down;
 	static int64_t t0;
 	const bool pressed = gpio_get_level(PIN_BTN) == 0;
-	if (pressed && !down) down = true, fired = false, t0 = now_ms;
-	if (down && pressed && !fired && now_ms - t0 >= LONG_PRESS_MS) {
-		fired = true;
-		if (d->state != UI_IDLE) inject("\r");
-		else if (d->ncells > 0) {
+	if (pressed && !down) down = true, t0 = now_ms;
+	if (down && !pressed) {
+		down = false;
+		const int64_t held = now_ms - t0;
+		if (held < 30) return;
+		if (held < HOLD_MS) {
+			view = (view + 1) % NVIEWS;
+			redraw_all();
+		} else if (held < LOCK_MS) {
+			inject(d->state == UI_IDLE ? "scan 1\r" : "\r");
+		} else if (d->state != UI_IDLE) {
+			inject("\r");
+		} else if (d->ncells > 0) {
 			char c[40];
 			snprintf(c, sizeof(c), "lock %ld.%ld %d\r", (long)(d->cell[0].khz / 1000), (long)(d->cell[0].khz % 1000 / 100),
 				 d->cell[0].pci);
@@ -429,10 +528,6 @@ static void button(const struct data *d, int64_t now_ms)
 		} else {
 			ui_error("hold: scan first, no cell to lock");
 		}
-	}
-	if (down && !pressed) {
-		down = false;
-		if (!fired && now_ms - t0 >= 30) inject(d->state == UI_IDLE ? "scan 1\r" : "\r");
 	}
 }
 
@@ -443,6 +538,15 @@ static void ui_task(void *arg)
 	for (;;) {
 		struct data d;
 		const int64_t ms = esp_timer_get_time() / 1000;
+		if (cfg_req) {
+			cfg_req = false;
+			panel_apply();	/* (the colour order is a start-time setting of the panel driver: `bgr` takes a reboot, or use the Kconfig) */
+			redraw_all();
+		}
+		if (test_req) {
+			test_req = false;
+			fill_test();
+		}
 		if (snapshot(&d)) {
 			button(&d, ms);
 			build(&d, (uint32_t)(ms / 1000));
@@ -473,13 +577,12 @@ void ui_init(void)
 		P("ui: panel init failed (%d), running without a display\n", e);
 		return;
 	}
-	set_geometry();
-	for (int i = 0; i < NLINES; i++) memset(&shown[i], 0xFF, sizeof(shown[i])); /* nothing drawn yet: draw it all once */
+	redraw_all();
 	g.state = UI_IDLE;
 	g_up = true;
 	gpio_set_level(PIN_BL, 1);
-	P("ui: ST7789 %dx%d on SPI2 (mosi %d sclk %d cs %d dc %d rst %d bl %d), button gpio %d\n", LCD_W, LCD_H, PIN_MOSI, PIN_SCLK,
-	  PIN_CS, PIN_DC, PIN_RST, PIN_BL, PIN_BTN);
+	P("ui: ST7789 %dx%d on SPI2 at %d MHz (mosi %d sclk %d cs %d dc %d rst %d bl %d), button gpio %d\n", LCD_W, LCD_H,
+	  CONFIG_CELL_SCAN_UI_SPI_MHZ, PIN_MOSI, PIN_SCLK, PIN_CS, PIN_DC, PIN_RST, PIN_BL, PIN_BTN);
 	if (xTaskCreatePinnedToCore(ui_task, "ui", 3072, NULL, 1, NULL, UI_CORE) != pdPASS) {
 		g_up = false;
 		P("ui: no memory for the task\n");

@@ -148,6 +148,8 @@ static bool run(char **w, int n)
 		ui_state(UI_IDLE);
 	}
 	else if (!strcmp(w[0], "xtal")) cmd_xtal(w, n);
+	else if (!strcmp(w[0], "ui") && ui_cmd(w, n)) {
+	}
 	else if (!strcmp(w[0], "selftest")) {
 		ui_state(UI_SELFTEST);
 		scan_selftest();

@@ -42,6 +42,10 @@ menu "cell_scan"
         int "Button GPIO (active low)"
         depends on CELL_SCAN_UI
         default 0
+    config CELL_SCAN_UI_SPI_MHZ
+        int "LCD SPI clock, MHz (20 is clean; 40 showed noise on edges)"
+        depends on CELL_SCAN_UI
+        default 20
     config CELL_SCAN_UI_INVERT
         int "Invert panel colours (1 for IPS panels such as this one)"
         depends on CELL_SCAN_UI
