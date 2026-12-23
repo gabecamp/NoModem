@@ -134,6 +134,23 @@ static void ab(uint32_t addr, int bit)
 	P("\n");
 }
 
+/* Wi-Fi packet lengths in bytes, from the received PHY headers (debug lanes 16-17). Lengths only, no contents.
+ * n frames of 1314 bytes sent as one burst show as n * 1320 - 2; noise gives false headers with random lengths. */
+static void packets(int captures)
+{
+	struct esp_sdr_rx_burst b;
+	int printed = 0;
+
+	for (int c = 0; c < captures && printed < 120; c++) {
+		if (esp_sdr_probe_tap(16 | 17 << 6, ESP_SDR_RATE_16MSPS, 16380, &b) != 0) return;
+		for (size_t j = 9; j < b.count && printed < 120; j++) {
+			const uint32_t v = b.words[j] & 0xffff;
+			if (v != 0 && v != (b.words[j - 1] & 0xffff)) P("%lu%s", (unsigned long)v, ++printed % 12 ? " " : "\n");
+		}
+	}
+	P("\npackets: %d\n", printed);
+}
+
 /* Every change of one debug word over consecutive 1 ms captures. */
 static void words(uint32_t k, int captures)
 {
@@ -384,6 +401,7 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
 	else if (!strcmp(w[0], "fall")) waterfall();
+	else if (!strcmp(w[0], "packets") && n == 2) packets(atoi(w[1]));
 	else if (!strcmp(w[0], "settle") && n == 4) settle((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]));
 	else if (!strcmp(w[0], "sweep") && n == 3) sweep((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "levels") && n == 2) levels(atoi(w[1]));
