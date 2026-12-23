@@ -91,6 +91,9 @@ extern void stop_tx_tone(unsigned int en);
 #define phy_stop_tx_tone    stop_tx_tone
 /* librftest.a: force, index, bt (0 selects the Wi-Fi AGC). */
 extern void force_rx_gain(unsigned int force, unsigned int index, unsigned int bt);
+/* librftest.a: one-shot RF-cert power reading at the tuned LO (REG 0x60006164 >> 10, via two g_phyFuns calls);
+ * no arguments, no return-value documentation upstream. CONFIG_ESP_PHY_ENABLE_CERT_TEST must link librftest.a. */
+extern int32_t get_iq_est_pwr(void);
 /* librftest.a: gain memory index, baseband code, digital gain; writes slot 0 and turns TX power tracking off. */
 extern void force_tx_gain(unsigned int gain, unsigned int bb, int dig);
 /* librftest.a: en sets the front end's force-TX-on bit (0x60006000 bit 1). */

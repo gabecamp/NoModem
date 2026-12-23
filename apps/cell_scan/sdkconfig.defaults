@@ -20,3 +20,5 @@ CONFIG_SPI_MASTER_ISR_IN_IRAM=n
 CONFIG_GDMA_CTRL_FUNC_IN_IRAM=n
 # app_main only starts the scan task and returns: the default 3.5 KB main stack is internal heap the screen UI needs.
 CONFIG_ESP_MAIN_TASK_STACK_SIZE=2048
+# links librftest.a (vendor RF-cert test functions, e.g. the power-estimator reading the "power" console command uses)
+CONFIG_ESP_PHY_ENABLE_CERT_TEST=y

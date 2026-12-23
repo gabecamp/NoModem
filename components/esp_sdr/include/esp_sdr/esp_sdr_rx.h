@@ -82,6 +82,10 @@ void esp_sdr_rx_span_copy(const struct esp_sdr_rx_span *span, size_t from, size_
 /** @return Capture sample rate in Hz, or 0 for an unknown rate. */
 uint32_t esp_sdr_rx_rate_hz(enum esp_sdr_rate rate);
 
+/** Vendor RF-cert power estimator (librftest.a, needs CONFIG_ESP_PHY_ENABLE_CERT_TEST): one reading at the
+ * current LO, raw units (not dBm; no calibration table). Settles over a few hundred microseconds. 0 or -EAGAIN. */
+int esp_sdr_rx_power_raw(int32_t *out);
+
 /* Receive words carry Q in the low field (checked against a known carrier); transmit words the other way round. */
 
 /** @return In-phase component of a raw receive word, -512 to 511. */

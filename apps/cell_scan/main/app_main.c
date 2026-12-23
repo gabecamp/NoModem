@@ -131,7 +131,7 @@ static void cmd_xtal(char **w, int n)
 static bool needs_radio(const char *c)
 {
 	return !strcmp(c, "scan") || !strcmp(c, "lock") || !strcmp(c, "selftest") || !strcmp(c, "diag") ||
-	       !strcmp(c, "gain");
+	       !strcmp(c, "gain") || !strcmp(c, "power");
 }
 
 static bool run(char **w, int n)
@@ -166,6 +166,13 @@ static bool run(char **w, int n)
 		scan_print(g_cells, g_n);
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
+	else if (!strcmp(w[0], "power")) {
+		int32_t raw;
+		int ret = esp_sdr_rx_power_raw(&raw);
+
+		if (ret == 0) P("power: %ld raw (librftest get_iq_est_pwr, not dBm)\n", (long)raw);
+		else P("power: failed (%d)\n", ret);
+	}
 	else if (!strcmp(w[0], "ppb") && n == 2) P("ppb %s: %d\n", w[1], esp_sdr_set_freq_corr_ppb(atoi(w[1])));
 	else if (!strcmp(w[0], "heap"))
 		P("heap int_free=%u int_min=%u int_largest=%u psram_free=%u stack_unused=%u\n",
@@ -201,7 +208,7 @@ static void scan_task(void *arg)
 	if (rc != 0) ui_error("start failed (%d)", rc);
 	if (rc != 0) P("cell_scan: start failed (%d)\n", rc);
 	else P("cell_scan: ready; crystal %ld ppb (%s). Commands: scan [band | from to], lock <MHz> [PCI], "
-	       "xtal [set <ppb> | clear], selftest, diag <MHz>\n", (long)ppb, g_stored ? "stored" : "not measured yet");
+	       "xtal [set <ppb> | clear], selftest, diag <MHz>, power\n", (long)ppb, g_stored ? "stored" : "not measured yet");
 	static const struct lab_shell shell = {build_stamp, no_sim, sim_none, sim_clear, run};
 	lab_shell_run(&shell);
 }

@@ -335,3 +335,15 @@ int esp_sdr_tx_set_lpf(int code_a, int code_b)
 	sdr_mutex_unlock(&esp_sdr_lock);
 	return 0;
 }
+
+int esp_sdr_rx_power_raw(int32_t *out)
+{
+	sdr_mutex_lock(&esp_sdr_lock);
+	if (!esp_sdr_ready) {
+		sdr_mutex_unlock(&esp_sdr_lock);
+		return -EAGAIN;
+	}
+	*out = get_iq_est_pwr();
+	sdr_mutex_unlock(&esp_sdr_lock);
+	return 0;
+}
