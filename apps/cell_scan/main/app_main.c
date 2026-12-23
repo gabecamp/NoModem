@@ -136,7 +136,7 @@ static bool needs_radio(const char *c)
 	       !strcmp(c, "tune") || !strcmp(c, "tap") || !strcmp(c, "tapall") || !strcmp(c, "est") || !strcmp(c, "trace") || !strcmp(c, "mux") ||
 	       !strcmp(c, "ab") || !strcmp(c, "words") || !strcmp(c, "beacons") || !strcmp(c, "hop") ||
 	       !strcmp(c, "diagbus") || !strcmp(c, "corr") || !strcmp(c, "settle") ||
-	       !strcmp(c, "sweep") || !strcmp(c, "levels") || !strcmp(c, "hopload");
+	       !strcmp(c, "sweep") || !strcmp(c, "levels") || !strcmp(c, "hopload") || !strcmp(c, "fall");
 }
 
 static bool run(char **w, int n)
@@ -215,7 +215,7 @@ static void scan_task(void *arg)
 	if (rc != 0) ui_error("start failed (%d)", rc);
 	if (rc != 0) P("cell_scan: start failed (%d)\n", rc);
 	else P("cell_scan: ready; crystal %ld ppb (%s). Commands: scan [band | from to], lock <MHz> [PCI], "
-	       "xtal [set <ppb> | clear], selftest, diag <MHz>, power\n", (long)ppb, g_stored ? "stored" : "not measured yet");
+	       "xtal [set <ppb> | clear], selftest, diag <MHz>, power, fall\n", (long)ppb, g_stored ? "stored" : "not measured yet");
 	static const struct lab_shell shell = {build_stamp, no_sim, sim_none, sim_clear, run};
 	lab_shell_run(&shell);
 }

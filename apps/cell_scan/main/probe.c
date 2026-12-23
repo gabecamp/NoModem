@@ -8,6 +8,7 @@
 
 #include "probe.h"
 #include "sdr_os.h"
+#include "ui.h"
 
 #define P sdr_console_printf
 
@@ -310,6 +311,62 @@ static void levels(int n)
 	}
 }
 
+/* The 2.4 GHz waterfall on the screen: each line is the strongest of 8 sweeps, until a key. */
+#define SCAN_GAIN 40	/* what app_main.c starts the scanner with */
+#define SCAN_LPF 0
+static void waterfall(void)
+{
+	enum { per_line = 8, settle_us = 30, len = 2047 };
+	struct esp_sdr_probe_hop h;
+	struct esp_sdr_probe_est e;
+	const uint32_t was = esp_sdr_get_freq();
+	const int64_t t0 = sdr_uptime_ms();
+	int rc = esp_sdr_set_freq(2440);	/* off the 5/6 divider */
+	int lines = 0;
+	float floor_db = 99, sum[UI_FALL_COLS] = {0};
+
+	if (rc == 0) rc = esp_sdr_rx_set_lpf(ESP_SDR_RX_LPF_MAX);
+	if (rc == 0) rc = esp_sdr_rx_set_gain(50);
+	P("fall: 2400 - 2484 MHz on the screen, any key stops\n");
+	while (sdr_console_getc() >= 0) { /* what is left of the command line */
+	}
+	ui_state(UI_FALL);
+	while (rc == 0 && sdr_console_getc() < 0) {
+		float top[UI_FALL_COLS] = {0};
+		uint8_t db[UI_FALL_COLS];
+		for (int k = 0; k < per_line && rc == 0; k++)
+			for (int i = 0; i < UI_FALL_COLS && rc == 0; i++) {
+				rc = esp_sdr_probe_hop(2400U + i, &h);
+				sdr_busy_wait_us(settle_us);
+				if (rc == 0) rc = esp_sdr_probe_est(len, 0, &e);
+				if (rc != 0) break;
+				const float n = len + 1, di = e.reg[5] / 64.0f / n, dq = e.reg[6] / 64.0f / n;
+				const float p = e.reg[7] * 8.0f / n - di * di - dq * dq;
+				if (p > top[i]) top[i] = p;
+			}
+		float low = 99;
+		for (int i = 0; i < UI_FALL_COLS; i++) {
+			top[i] = 10 * log10f(top[i] > .1f ? top[i] : .1f);
+			if (top[i] < low) low = top[i];
+		}
+		if (low < floor_db) floor_db = low;	/* the quietest line so far is black */
+		for (int i = 0; i < UI_FALL_COLS; i++) {
+			const float v = top[i] - floor_db;
+			sum[i] += top[i];
+			db[i] = (uint8_t)(v < 0 ? 0 : v > 99 ? 99 : v);
+		}
+		if (rc == 0) ui_fall_row(db), lines++;
+		if (lines % 32 == 0) vTaskDelay(1);	/* let the idle task run */
+	}
+	ui_state(UI_IDLE);
+	P("fall: rc %d, %d lines in %lld ms, floor %.1f dB\n", rc, lines, (long long)(sdr_uptime_ms() - t0), (double)floor_db);
+	for (int i = 0; i < UI_FALL_COLS && lines > 0; i++)	/* the average line, to check the picture against */
+		P("%d:%.0f%s", 2400 + i, (double)(sum[i] / lines), i % 17 == 16 ? "\n" : " ");
+	(void)esp_sdr_rx_set_gain(SCAN_GAIN);
+	(void)esp_sdr_rx_set_lpf(SCAN_LPF);
+	(void)esp_sdr_set_freq(was);
+}
+
 bool probe_cmd(char **w, int n)
 {
 	if (!strcmp(w[0], "tune") && n == 2) P("tune: %d\n", esp_sdr_set_freq((uint32_t)atoi(w[1])));
@@ -326,6 +383,7 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "beacons") && n == 2) beacons(atoi(w[1]));
 	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
+	else if (!strcmp(w[0], "fall")) waterfall();
 	else if (!strcmp(w[0], "settle") && n == 4) settle((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]));
 	else if (!strcmp(w[0], "sweep") && n == 3) sweep((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "levels") && n == 2) levels(atoi(w[1]));

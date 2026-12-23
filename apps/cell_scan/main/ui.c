@@ -200,6 +200,23 @@ void ui_selftest(int cells, int wrong, int phantoms)
 	W_END();
 }
 
+/* The waterfall: a ring of lines in PSRAM, one writer (the scan task), one reader (the display task). */
+#define FALL_Y 21		/* below the header line */
+#define FALL_H 128		/* one pixel row per line, newest on top */
+#define FALL_RING 256		/* twice what is shown: the writer never reaches a line being drawn */
+#define FALL_X0 XM
+#define FALL_W (LCD_W - 2 * XM)
+static uint8_t (*fall)[UI_FALL_COLS];
+static volatile uint32_t fall_n;	/* lines written since the start */
+
+void ui_fall_row(const uint8_t *db)
+{
+	if (!g_up) return;
+	memcpy(fall[fall_n % FALL_RING], db, UI_FALL_COLS);
+	__sync_synchronize();
+	fall_n++;
+}
+
 /* ---- the console: the BOOT button types commands, ahead of the USB console's own input ---- */
 static char inj[48];
 static volatile uint32_t inj_r, inj_w;
@@ -307,13 +324,14 @@ static void put(struct line *l, int col, uint8_t attr, const char *fmt, ...)
 		if (col + i >= 0) l->t[col + i] = t[i], l->a[col + i] = attr;
 }
 
-#define NVIEWS 3
-static int view;	/* 0 status, 1 cells, 2 system */
+#define NVIEWS 4
+#define V_FALL 3
+static int view;	/* 0 status, 1 cells, 2 system, 3 waterfall */
 
 static void build(const struct data *d, uint32_t up_s)
 {
-	static const char *const names[] = {"IDLE", "SCAN", "LOCK", "TEST"};
-	static const uint8_t colours[] = {A_DIM, A_ORG, A_MAG, A_TEAL};
+	static const char *const names[] = {"IDLE", "SCAN", "LOCK", "TEST", "FALL"};
+	static const uint8_t colours[] = {A_DIM, A_ORG, A_MAG, A_TEAL, A_TEAL};
 	struct line *l;
 	nl = 0, cy = 0;
 	add(0, 3);
@@ -379,6 +397,22 @@ static void build(const struct data *d, uint32_t up_s)
 			put(l, 2, r->snr < 3 ? A_MAG : A_TXT, "%.0fdB snr %.0f", (double)r->sig, (double)r->snr);
 			put(l, -1, A_DIM, "%s", r->plmn);
 		}
+	} else if (view == V_FALL) {
+		l = add(2, 0);
+		put(l, 0, A_ORG, "WATERFALL");
+		if (d->state == UI_FALL && fall_n) {
+			const uint8_t *row = fall[(fall_n - 1) % FALL_RING];
+			int best = 0;
+			for (int i = 1; i < UI_FALL_COLS; i++) if (row[i] > row[best]) best = i;
+			put(l, -1, A_TEAL, "%d MHz +%2d", 2400 + best, row[best]);
+		} else {
+			put(l, -1, A_DIM, d->state == UI_IDLE ? "hold=start" : "%s runs", names[d->state]);
+		}
+		add(0, FALL_Y + FALL_H - cy);	/* fall_draw() paints over this */
+		l = add(2, 0);			/* Wi-Fi channel centres: 2412, 2437, 2462 MHz */
+		put(l, 2, A_DIM, "ch1");
+		put(l, 10, A_DIM, "ch6");
+		put(l, 17, A_DIM, "ch11");
 	} else {
 		l = add(2, 0);
 		put(l, 0, A_ORG, "SYSTEM");
@@ -459,6 +493,44 @@ static void flush(void)
 	}
 }
 
+/* dB above the floor to colour: black, teal, orange, near white. */
+static uint16_t heat(int db)
+{
+	static const uint8_t stop[][4] = {{0, 8, 8, 10}, {4, 8, 34, 40}, {14, 31, 209, 196}, {26, 255, 127, 0}, {38, 255, 240, 220}};
+	int k = 0;
+	if (db >= 38) db = 38;
+	while (k < 3 && db > stop[k + 1][0]) k++;
+	const int span = stop[k + 1][0] - stop[k][0], f = db - stop[k][0];
+	int c[3];
+	for (int i = 0; i < 3; i++) c[i] = stop[k][i + 1] + (stop[k + 1][i + 1] - stop[k][i + 1]) * f / span;
+	return RGB(c[0], c[1], c[2]);
+}
+
+static void fall_draw(void)
+{
+	static uint32_t drawn;
+	const uint32_t n = fall_n;
+	if (n == drawn) return;
+	drawn = n;
+	uint16_t lut[39];
+	for (int i = 0; i < 39; i++) lut[i] = heat(i);
+	for (int y = 0; y < FALL_H; y += BAND) {
+		xSemaphoreTake(dma_done, portMAX_DELAY);
+		xSemaphoreGive(dma_done);	/* the previous strip is out */
+		for (int r = 0; r < BAND; r++) {
+			const uint32_t age = (uint32_t)(y + r);
+			const uint8_t *row = age < n ? fall[(n - 1 - age) % FALL_RING] : NULL;
+			uint16_t *px = strip + r * LCD_W;
+			for (int x = 0; x < LCD_W; x++) {
+				const int i = x - FALL_X0;
+				const int v = row && i >= 0 && i < FALL_W ? row[i * UI_FALL_COLS / FALL_W] : 0;
+				px[x] = lut[v > 38 ? 38 : v];
+			}
+		}
+		push(FALL_Y + y, BAND);
+	}
+}
+
 static void redraw_all(void) { for (int i = 0; i < NLINES; i++) memset(&shown[i], 0xFF, sizeof(shown[i])); }
 
 /* `ui test`: full-screen red, green, blue, white, black, then a 1 px white frame, 1.5 s each (fills the panel, not just the text area). */
@@ -491,6 +563,7 @@ bool ui_cmd(char **w, int n)
 {
 	if (!g_up) return false;
 	if (n == 2 && !strcmp(w[1], "test")) test_req = true;
+	else if (n == 3 && !strcmp(w[1], "view") && atoi(w[2]) >= 0 && atoi(w[2]) < NVIEWS) view = atoi(w[2]), cfg_req = true;
 	else if (n == 3) {
 		const int v = atoi(w[2]);
 		if (!strcmp(w[1], "inv")) opt_inv = v;
@@ -508,7 +581,7 @@ bool ui_cmd(char **w, int n)
 	return true;
 }
 
-/* BOOT button: tap = next page, hold 0.8 s = scan, all ranges (or stop what runs), hold 2.5 s = lock the strongest cell found. */
+/* The waterfall page starts `fall` when it opens and stops it when it is left. BOOT button: tap = next page, hold 0.8 s = scan, all ranges (or stop what runs), hold 2.5 s = lock the strongest cell found. */
 static void button(const struct data *d, int64_t now_ms)
 {
 	static bool down;
@@ -522,8 +595,10 @@ static void button(const struct data *d, int64_t now_ms)
 		if (held < HOLD_MS) {
 			view = (view + 1) % NVIEWS;
 			redraw_all();
+			if (view == V_FALL && d->state == UI_IDLE) inject("fall\r");
+			else if (d->state == UI_FALL) inject("\r");
 		} else if (held < LOCK_MS) {
-			inject(d->state == UI_IDLE ? "scan\r" : "\r");
+			inject(d->state != UI_IDLE ? "\r" : view == V_FALL ? "fall\r" : "scan\r");
 		} else if (d->state != UI_IDLE) {
 			inject("\r");
 		} else if (d->ncells > 0) {
@@ -557,6 +632,7 @@ static void ui_task(void *arg)
 			button(&d, ms);
 			build(&d, (uint32_t)(ms / 1000));
 			flush();
+			if (view == V_FALL) fall_draw();
 		}
 		vTaskDelay(pdMS_TO_TICKS(40));
 	}
@@ -569,7 +645,8 @@ void ui_init(void)
 	shown = cur ? cur + NLINES : NULL;
 	strip = heap_caps_malloc(LCD_W * BAND * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
 	dma_done = xSemaphoreCreateBinary();
-	if (!gp || !cur || !strip || !dma_done) {
+	fall = heap_caps_calloc(FALL_RING, sizeof(*fall), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+	if (!gp || !cur || !strip || !dma_done || !fall) {
 		P("ui: no memory for the display, running without it\n");
 		return;
 	}
