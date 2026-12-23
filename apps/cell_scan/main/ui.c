@@ -44,7 +44,7 @@
 #define ROWS_CELLS 5
 #define XM 4		/* left and right text margin, pixels */
 #define COLMAX 40
-#define HOLD_MS 800	/* hold: scan 1 or stop */
+#define HOLD_MS 800	/* hold: scan (all ranges) or stop */
 #define LOCK_MS 2500	/* long hold: lock the strongest cell */
 
 /* Colours: near-black, Division Orange, teal, magenta (RGB565, sent high byte first). */
@@ -66,6 +66,7 @@ struct data {
 	enum ui_state state;
 	int32_t khz;
 	int done, total;
+	uint32_t t0_s;	/* uptime second the sweep started */
 	struct row cell[UI_CELLS];
 	int ncells;
 	bool have_ppb;
@@ -106,7 +107,7 @@ void ui_state(enum ui_state s)
 	if (!g_up) return;
 	W_BEGIN();
 	g.state = s;
-	if (s == UI_SCAN) g.done = 0, g.st_done = false;
+	if (s == UI_SCAN) g.done = 0, g.st_done = false, g.t0_s = (uint32_t)(esp_timer_get_time() / 1000000);
 	if (s == UI_SELFTEST) g.st_done = false;
 	if (s == UI_LOCK) g.lock_found = false;
 	W_END();
@@ -352,10 +353,15 @@ static void build(const struct data *d, uint32_t up_s)
 		else
 			put(l, 0, A_TEAL, "%d cell%s found", d->ncells, d->ncells == 1 ? "" : "s");
 		l = add(2, 0);
-		put(l, 0, A_DIM, "up %02lu:%02lu:%02lu", (unsigned long)(up_s / 3600), (unsigned long)(up_s / 60 % 60), (unsigned long)(up_s % 60));
+		if (d->state == UI_SCAN) {
+			const uint32_t e = up_s - d->t0_s;
+			put(l, 0, A_ORG, "sweep %02lu:%02lu", (unsigned long)(e / 60), (unsigned long)(e % 60));
+		} else {
+			put(l, 0, A_DIM, "up %02lu:%02lu:%02lu", (unsigned long)(up_s / 3600), (unsigned long)(up_s / 60 % 60), (unsigned long)(up_s % 60));
+		}
 		put(l, -1, A_DIM, "1/%d", NVIEWS);
 		l = add(2, 0);
-		put(l, 0, A_DIM, "BOOT tap=page hold=scan");
+		put(l, 0, A_DIM, "tap=page hold=scan all");
 	} else if (view == 1) {
 		l = add(2, 0);
 		put(l, 0, A_ORG, "STRONGEST CELLS");
@@ -502,7 +508,7 @@ bool ui_cmd(char **w, int n)
 	return true;
 }
 
-/* BOOT button: tap = next page, hold 0.8 s = scan band 1 (or stop what runs), hold 2.5 s = lock the strongest cell found. */
+/* BOOT button: tap = next page, hold 0.8 s = scan, all ranges (or stop what runs), hold 2.5 s = lock the strongest cell found. */
 static void button(const struct data *d, int64_t now_ms)
 {
 	static bool down;
@@ -517,7 +523,7 @@ static void button(const struct data *d, int64_t now_ms)
 			view = (view + 1) % NVIEWS;
 			redraw_all();
 		} else if (held < LOCK_MS) {
-			inject(d->state == UI_IDLE ? "scan 1\r" : "\r");
+			inject(d->state == UI_IDLE ? "scan\r" : "\r");
 		} else if (d->state != UI_IDLE) {
 			inject("\r");
 		} else if (d->ncells > 0) {
