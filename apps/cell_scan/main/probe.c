@@ -329,6 +329,123 @@ static void levels(int n)
 	}
 }
 
+#define IQ_LANES 0x0c2040U
+
+/* Which debug bits change just before trigger @p source fires: for each bit of words 1..4 (lanes 4..19), how often its
+ * last change was within 2 us of the trigger, against within the 2 us that ended 100 us earlier. */
+static void trigbits(uint32_t source, int tries)
+{
+	enum { count = 4096, near = 32, back = 1600 };
+	for (uint32_t k = 1; k <= 4; k++) {
+		const uint32_t s = 4 * k;
+		int at[32] = {0}, before[32] = {0}, high[32] = {0}, used = 0;
+		for (int t = 0; t < tries; t++) {
+			struct esp_sdr_rx_burst b;
+			uint32_t us, pos, x = 0, y = 0;
+			if (esp_sdr_probe_trig(s | (s + 1) << 6 | (s + 2) << 12 | (s + 3) << 18, source, 0, true, count, 20000, &b, &us, &pos) != 0 ||
+			    us < 110) continue;	/* 102 us of history are looked at */
+			used++;
+			#define BACK(n) b.words[(pos - 1U - (uint32_t)(n)) & (count - 1)]	/* n samples before the stop */
+			for (int j = 0; j < near; j++) x |= BACK(j) ^ BACK(j + 1), y |= BACK(back + j) ^ BACK(back + j + 1);
+			const uint32_t last = BACK(0);
+			#undef BACK
+			for (int i = 0; i < 32; i++) at[i] += x >> i & 1, before[i] += y >> i & 1, high[i] += last >> i & 1;
+		}
+		P("trigbits %lu word %lu, %d used:", (unsigned long)source, (unsigned long)k, used);
+		for (int i = 0; i < 32; i++)
+			if (used > 0 && (at[i] - before[i]) * 100 / used >= 30)
+				P(" lane %lu bit %d %d%% (before %d%%, ends high %d%%)", (unsigned long)(s + (uint32_t)i / 8), i % 8, at[i] * 100 / used,
+				  before[i] * 100 / used, high[i] * 100 / used);
+		P("\n");
+	}
+}
+
+/* Bursts at the tuned frequency until a key or @p seconds: when, how long, how strong. The capture starts at hardware
+ * trigger 1 and lasts 1 ms; a burst still on at its end shows as > and is counted apart; the radio is deaf while each capture is worked on. */
+static void bursts(int seconds, float over_db)
+{
+	enum { count = 16380, len = 64, slices = count / len };	/* 4 us slices */
+	static const int edge[] = {20, 50, 100, 200, 500};
+	struct esp_sdr_rx_burst b;
+	int hist[7] = {0}, n = 0, weak = 0;
+	float quiet = 1e9f;
+	int64_t deaf = 0;
+
+	for (int k = 0; k < 400; k++) {	/* the quietest of 400 x 51 us is the floor */
+		const float p = probe_power(4095);
+		if (p > 0 && p < quiet) quiet = p;
+	}
+	const float limit = quiet * powf(10, over_db / 10);
+	P("bursts: %lu MHz, floor %.1f dB, counting %.0f dB over it; any key stops\n", (unsigned long)esp_sdr_get_freq(),
+	  (double)(10 * log10f(quiet)), (double)over_db);
+	while (sdr_console_getc() >= 0) {
+	}
+	const int64_t t0 = esp_timer_get_time();
+	while (esp_timer_get_time() - t0 < (int64_t)seconds * 1000000 && sdr_console_getc() < 0) {
+		uint32_t us, pos;
+		const int rc = esp_sdr_probe_trig(IQ_LANES, 1, 0, false, count, 20000, &b, &us, &pos);
+		const int64_t end = esp_timer_get_time();
+		if (rc == -ETIMEDOUT) continue;
+		if (rc != 0) { P("bursts: rc %d\n", rc); break; }
+		float sum = 0;
+		int first = -1, last = -1, found = 0;
+		for (int s = 0; s <= slices; s++) {	/* a burst ends at 8 us of quiet, or with the capture */
+			float si = 0, sq = 0, p = 0;
+			for (int j = s * len; s < slices && j < s * len + len; j++) {
+				const float x = esp_sdr_rx_i(b.words[j]), y = esp_sdr_rx_q(b.words[j]);
+				si += x; sq += y; p += x * x + y * y;
+			}
+			p = p / len - (si * si + sq * sq) / (len * len);
+			if (s < slices && p >= limit) {
+				if (first < 0) first = s, sum = 0;
+				sum += p, last = s;
+				continue;
+			}
+			if (first < 0 || (s < slices && s - last < 2)) continue;
+			const int long_us = (last - first + 1) * len / 16;
+			const float db = 10 * log10f(sum / (last - first + 1) / quiet);
+			int h = 0;
+			while (h < 5 && long_us >= edge[h]) h++;
+			hist[last == slices - 1 ? 6 : h]++;
+			if (n++ < 40) P("%9.3f ms %s%4d us %3.0f dB%s", (double)(end - t0 - count / 16 + first * len / 16) / 1000,
+					 last == slices - 1 ? ">" : " ", long_us, (double)db, n % 3 ? "  | " : "\n");
+			first = -1, found++;
+		}
+		if (!found) weak++;
+		deaf += esp_timer_get_time() - end;
+	}
+	const int64_t all = esp_timer_get_time() - t0;
+	P("\nbursts: %d in %.1f s, %d triggers under the limit, not listening %.0f%% of the time\n", n, (double)all / 1e6, weak,
+	  all > 0 ? 100.0 * (double)deaf / (double)all : 0.0);
+	P("bursts by length: <20 us %d, <50 %d, <100 %d, <200 %d, <500 %d, more %d, cut off by the end of a capture %d\n",
+	  hist[0], hist[1], hist[2], hist[3], hist[4], hist[5], hist[6]);
+}
+
+/* Does the decoder's notch 0 (0x6001d014: 13-bit signed step of 80 MHz / 8192, bit 13 on) reach the I/Q capture?
+ * Amplitude of the crystal harmonic 5 MHz above the tuned point with the notch off and on, taking turns. */
+static void notch(int step)
+{
+	volatile uint32_t *reg = (volatile uint32_t *)0x6001d014;
+	const uint32_t was = *reg;
+	float amp[2] = {0};
+	for (int k = 0; k < 400; k++) {
+		struct esp_sdr_rx_burst b;
+		float zr = 0, zi = 0;
+		*reg = k & 1 ? (was & ~0x3fffU) | ((uint32_t)step & 0x1fffU) | BIT(13) : was;
+		sdr_busy_wait_us(50);
+		if (esp_sdr_probe_tap(IQ_LANES, ESP_SDR_RATE_16MSPS, 1600, &b) != 0) break;
+		for (int j = 0; j < 1600; j++) {
+			const float a = 2 * (float)M_PI * (j * 5 & 15) / 16, c = cosf(a), s = sinf(a);
+			const float i = esp_sdr_rx_i(b.words[j]), q = esp_sdr_rx_q(b.words[j]);
+			zr += i * c + q * s; zi += q * c - i * s;
+		}
+		amp[k & 1] += hypotf(zr, zi) / 1600;
+	}
+	*reg = was;
+	P("notch step %d (%.2f MHz): tone %.2f off, %.2f on; register was %08lx\n", step, step * 80.0 / 8192, (double)(amp[0] / 200),
+	  (double)(amp[1] / 200), (unsigned long)was);
+}
+
 /* Which events fire hardware trigger @p source, and the mean power around them in 32 slices of 8 us, oldest first.
  * With ring the engine records all the time and stops @p delay after the trigger: the slices before that are history. */
 static void trig(uint32_t source, uint32_t delay, bool ring, int tries)
@@ -340,7 +457,7 @@ static void trig(uint32_t source, uint32_t delay, bool ring, int tries)
 	int fired = 0, used = 0;
 
 	for (int t = 0; t < tries; t++) {
-		const int rc = esp_sdr_probe_trig(source, delay, ring, count, 20000, &b, &us, &pos);
+		const int rc = esp_sdr_probe_trig(IQ_LANES, source, delay, ring, count, 20000, &b, &us, &pos);
 		if (rc == -ETIMEDOUT) continue;
 		if (rc != 0) { P("trig: rc %d\n", rc); return; }
 		fired++; us_sum += us;
@@ -473,6 +590,9 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
 	else if (!strcmp(w[0], "fall")) waterfall(n > 1 && !strcmp(w[1], "cells"));
 	else if (!strcmp(w[0], "trig") && n == 5) trig((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]) != 0, atoi(w[4]));
+	else if (!strcmp(w[0], "trigbits") && n == 3) trigbits((uint32_t)atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "bursts") && n >= 2) bursts(atoi(w[1]), n > 2 ? (float)atof(w[2]) : 10);
+	else if (!strcmp(w[0], "notch") && n == 2) notch(atoi(w[1]));
 	else if (!strcmp(w[0], "busy") && n == 3) busy(strtoul(w[1], NULL, 0), atoi(w[2]));
 	else if (!strcmp(w[0], "packets") && n == 2) packets(atoi(w[1]));
 	else if (!strcmp(w[0], "settle") && n == 4) settle((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]));

@@ -34,8 +34,9 @@ int esp_sdr_probe_hop_load(uint32_t slot, uint32_t mhz);
 int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, struct esp_sdr_rx_burst *burst,
 			      uint32_t *hop_sample);
 /** A 16 MS/s capture that waits up to @p wait_us (20000 at most) for hardware trigger @p source 1..7 (librftest's adctrig).
+ *  @p config: the byte-lane selectors, as esp_sdr_probe_tap(); 0x0c2040 is I/Q.
  *  @p ring: bit 17 of the control word; @p pos: the engine's position register. 0 or -ETIMEDOUT if nothing fired. */
-int esp_sdr_probe_trig(uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
+int esp_sdr_probe_trig(uint32_t config, uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
 		       struct esp_sdr_rx_burst *burst, uint32_t *waited_us, uint32_t *pos);
 
 #endif

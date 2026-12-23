@@ -242,7 +242,7 @@ int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, str
 
 #define DUMP_POS_REG 0x60033d60U
 
-int esp_sdr_probe_trig(uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
+int esp_sdr_probe_trig(uint32_t config, uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
 		       struct esp_sdr_rx_burst *burst, uint32_t *waited_us, uint32_t *pos)
 {
 	const uint32_t ctrl = DUMP_CTRL_16MSPS | FIELD_PREP(DUMP_CTRL_COUNT, count) | (ring ? BIT(17) : 0U) | source << 28 | delay << 20;
@@ -259,6 +259,7 @@ int esp_sdr_probe_trig(uint32_t source, uint32_t delay, bool ring, size_t count,
 	(void)esp_sdr_rx_gain_refresh();
 	regi2c_enter_critical();
 	saved = esp_sdr_dump_arm(usage);
+	REG_WRITE(DUMP_CONFIG_REG, config);
 	REG_WRITE(DUMP_CTRL_REG, ctrl);
 	t0 = sdr_cycles32();
 	REG_WRITE(DUMP_CTRL_REG, ctrl | DUMP_CTRL_RUN);
