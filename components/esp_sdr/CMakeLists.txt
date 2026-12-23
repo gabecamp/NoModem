@@ -1,5 +1,5 @@
 # esp_sdr: the S3 radio driver (a port of ESPARGOS esp-sdr).
-idf_component_register(SRCS "src/esp_sdr.c" "src/esp_sdr_rx.c" "src/esp_sdr_rx_span.c" "src/esp_sdr_tx.c"
+idf_component_register(SRCS "src/esp_sdr.c" "src/esp_sdr_rx.c" "src/esp_sdr_rx_span.c" "src/esp_sdr_tx.c" "src/esp_sdr_probe.c"
                        INCLUDE_DIRS "include"
                        PRIV_INCLUDE_DIRS "src" "../../third_party/esp-sdr"
                        REQUIRES sdr_os

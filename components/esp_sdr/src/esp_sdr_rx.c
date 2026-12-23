@@ -16,6 +16,7 @@
 /* A burst's words, past the engine's settling ones. */
 #define BURST_WORDS (__esp_sdr_bank_start + DUMP_FIRST_WORD)
 
+uint32_t esp_sdr_dump_config = DUMP_CONFIG_IQ;
 static int lpf_code = ESP_SDR_RX_LPF_AUTO;
 static int gain_index = ESP_SDR_RX_GAIN_AUTO;
 static uint32_t lpf_saved[2];
@@ -182,7 +183,7 @@ IRAM_ATTR uint32_t esp_sdr_dump_arm(uint32_t usage)
 	uint32_t saved = DUMP_USAGE_READ();
 
 	REG_WRITE(DUMP_CTRL_REG, 0);
-	REG_WRITE(DUMP_CONFIG_REG, DUMP_CONFIG_IQ);
+	REG_WRITE(DUMP_CONFIG_REG, esp_sdr_dump_config);
 	DUMP_USAGE_WRITE((saved & ~DUMP_USAGE_M) | usage);
 	return saved;
 }

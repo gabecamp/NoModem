@@ -2,7 +2,7 @@ set(repo ${CMAKE_CURRENT_LIST_DIR}/../../..)
 
 # The console (app_main.c, on apps/lab_shell.c), the scan (scan.c) and the cell search (pss.c, sss.c, synth.c and
 # sib1.c: plain C, also built on the PC).
-idf_component_register(SRCS "app_main.c" "scan.c" "pss.c" "sss.c" "synth.c" "sib1.c" "ui.c" "../../lab_shell.c"
+idf_component_register(SRCS "app_main.c" "scan.c" "pss.c" "sss.c" "synth.c" "sib1.c" "ui.c" "probe.c" "../../lab_shell.c"
                        INCLUDE_DIRS "." "../.."
                        REQUIRES esp_sdr sdr_os lte_phy lte20 board_xtal esp_timer esp_lcd esp_driver_spi esp_driver_gpio)
 # The screen UI (ui.c) types console commands for the BOOT button: it wraps sdr_console_getc, so its characters come

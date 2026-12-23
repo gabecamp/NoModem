@@ -112,6 +112,9 @@ void regi2c_exit_critical(void);
 #define __esp_sdr_bank1_start ((uint32_t *)ESP_SDR_BANK_DAC1_ADDR)
 #define __esp_sdr_bank0_start ((uint32_t *)ESP_SDR_BANK_DAC2_ADDR)
 
+/* The dump engine's lane selectors; only esp_sdr_probe.c changes them. */
+extern uint32_t esp_sdr_dump_config;
+
 /* Radio state, guarded by esp_sdr_lock (esp_sdr.c). */
 extern sdr_mutex_t esp_sdr_lock;
 extern uint32_t esp_sdr_freq_mhz;

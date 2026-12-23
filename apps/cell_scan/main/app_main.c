@@ -15,6 +15,7 @@
 #include "board_xtal.h"
 #include "lab_shell.h"
 #include "lte_phy_internal.h"
+#include "probe.h"
 #include "scan.h"
 #include "ui.h"
 #include "sdr_os.h"
@@ -131,7 +132,9 @@ static void cmd_xtal(char **w, int n)
 static bool needs_radio(const char *c)
 {
 	return !strcmp(c, "scan") || !strcmp(c, "lock") || !strcmp(c, "selftest") || !strcmp(c, "diag") ||
-	       !strcmp(c, "gain") || !strcmp(c, "power");
+	       !strcmp(c, "gain") || !strcmp(c, "power") ||
+	       !strcmp(c, "tune") || !strcmp(c, "tap") || !strcmp(c, "tapall") || !strcmp(c, "est") || !strcmp(c, "trace") || !strcmp(c, "mux") ||
+	       !strcmp(c, "ab") || !strcmp(c, "words");
 }
 
 static bool run(char **w, int n)
@@ -166,6 +169,8 @@ static bool run(char **w, int n)
 		scan_print(g_cells, g_n);
 	}
 	else if (!strcmp(w[0], "gain") && n == 2) P("gain %s: %d\n", w[1], esp_sdr_rx_set_gain(atoi(w[1])));
+	else if (probe_cmd(w, n)) {
+	}
 	else if (!strcmp(w[0], "power")) {
 		int32_t raw;
 		int ret = esp_sdr_rx_power_raw(&raw);
