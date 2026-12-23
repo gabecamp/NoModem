@@ -329,6 +329,41 @@ static void levels(int n)
 	}
 }
 
+/* Which events fire hardware trigger @p source, and the mean power around them in 32 slices of 8 us, oldest first.
+ * With ring the engine records all the time and stops @p delay after the trigger: the slices before that are history. */
+static void trig(uint32_t source, uint32_t delay, bool ring, int tries)
+{
+	enum { count = 4096, slices = 32, len = count / slices };
+	struct esp_sdr_rx_burst b;
+	float slice[slices] = {0};
+	uint32_t us, pos, us_sum = 0;
+	int fired = 0, used = 0;
+
+	for (int t = 0; t < tries; t++) {
+		const int rc = esp_sdr_probe_trig(source, delay, ring, count, 20000, &b, &us, &pos);
+		if (rc == -ETIMEDOUT) continue;
+		if (rc != 0) { P("trig: rc %d\n", rc); return; }
+		fired++; us_sum += us;
+		if (ring && us < 300) continue;	/* the ring was not full yet */
+		used++;
+		const uint32_t from = ring ? pos & (count - 1) : 0;
+		for (int s = 0; s < slices; s++) {
+			float si = 0, sq = 0, p = 0;
+			for (int j = 0; j < len; j++) {
+				const uint32_t v = b.words[(from + (uint32_t)(s * len + j)) & (count - 1)];
+				const float x = esp_sdr_rx_i(v), y = esp_sdr_rx_q(v);
+				si += x; sq += y; p += x * x + y * y;
+			}
+			p = p / len - (si * si + sq * sq) / (len * len);
+			slice[s] += 10 * log10f(p > .1f ? p : .1f);
+		}
+	}
+	P("trig %lu delay %lu ring %d: %d of %d, mean %lu us, dB per 8 us:", (unsigned long)source, (unsigned long)delay,
+	  ring, fired, tries, (unsigned long)(fired ? us_sum / fired : 0));
+	for (int s = 0; s < slices && used; s++) P(" %.0f", (double)(slice[s] / used));
+	P("\n");
+}
+
 /* The receiver's channel-busy counters (libphy's phy_set_cca_cnt, phy_get_cca_cnt): a window, two counts, a done flag. */
 static void busy(uint32_t window, int n)
 {
@@ -437,6 +472,7 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "hop") && n == 2) hop((uint32_t)atoi(w[1]));
 	else if (!strcmp(w[0], "diagbus")) diag_bus();
 	else if (!strcmp(w[0], "fall")) waterfall(n > 1 && !strcmp(w[1], "cells"));
+	else if (!strcmp(w[0], "trig") && n == 5) trig((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]) != 0, atoi(w[4]));
 	else if (!strcmp(w[0], "busy") && n == 3) busy(strtoul(w[1], NULL, 0), atoi(w[2]));
 	else if (!strcmp(w[0], "packets") && n == 2) packets(atoi(w[1]));
 	else if (!strcmp(w[0], "settle") && n == 4) settle((uint32_t)atoi(w[1]), (uint32_t)atoi(w[2]), atoi(w[3]));

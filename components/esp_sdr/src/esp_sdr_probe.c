@@ -239,3 +239,41 @@ int esp_sdr_probe_hop_capture(uint32_t mhz, uint32_t delay_us, size_t count, str
 	burst->count = count;
 	return ret;
 }
+
+#define DUMP_POS_REG 0x60033d60U
+
+int esp_sdr_probe_trig(uint32_t source, uint32_t delay, bool ring, size_t count, uint32_t wait_us,
+		       struct esp_sdr_rx_burst *burst, uint32_t *waited_us, uint32_t *pos)
+{
+	const uint32_t ctrl = DUMP_CTRL_16MSPS | FIELD_PREP(DUMP_CTRL_COUNT, count) | (ring ? BIT(17) : 0U) | source << 28 | delay << 20;
+	uint32_t usage, saved, t0;
+	int ret = 0;
+
+	if (source < 1U || source > 7U || delay > 255U || count > ESP_SDR_SAMPLES_MAX || wait_us > DUMP_TIMEOUT_US ||
+	    esp_sdr_bank_usage(&usage) != 0) return -EINVAL;
+	sdr_mutex_lock(&esp_sdr_lock);
+	if (!esp_sdr_ready) {
+		sdr_mutex_unlock(&esp_sdr_lock);
+		return -EAGAIN;
+	}
+	(void)esp_sdr_rx_gain_refresh();
+	regi2c_enter_critical();
+	saved = esp_sdr_dump_arm(usage);
+	REG_WRITE(DUMP_CTRL_REG, ctrl);
+	t0 = sdr_cycles32();
+	REG_WRITE(DUMP_CTRL_REG, ctrl | DUMP_CTRL_RUN);
+	while ((REG_READ(DUMP_CTRL_REG) & DUMP_CTRL_DONE) == 0U) {
+		if (sdr_cycles_to_us(sdr_cycles32() - t0) > wait_us) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+	}
+	*waited_us = sdr_cycles_to_us(sdr_cycles32() - t0);
+	*pos = REG_READ(DUMP_POS_REG);
+	esp_sdr_dump_disarm(saved);
+	regi2c_exit_critical();
+	sdr_mutex_unlock(&esp_sdr_lock);
+	burst->words = esp_sdr_rx_burst_words();
+	burst->count = count;
+	return ret;
+}
