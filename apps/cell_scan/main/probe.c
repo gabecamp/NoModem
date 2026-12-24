@@ -584,19 +584,21 @@ static void kinds(uint32_t source, int tries)
 }
 
 /* Is the signal here LTE or NR? Their symbols repeat their own end after 66.7 us (15 kHz carriers) or 33.3 us (30 kHz): a
- * correlation of some 7% at just that lag, whatever the cell. Each value is the peak near the lag against the other lags. */
-static void cp(int captures)
+ * correlation of some 7% at just that lag, whatever the cell. Per lag set: the peak (%), its lag, the mean of the others. */
+enum { CP_SPAN = 20, CP_N = 2 * CP_SPAN + 1 };
+static const int cp_centre[3] = {1067, 533, 800};	/* 15 kHz, 30 kHz, and a lag that means nothing */
+static bool cp_measure(int captures, int sets, float *peak, int *lag, float *others)
 {
-	enum { count = 16380, span = 20, n = 2 * span + 1 };
-	static const int centre[3] = {1067, 533, 800};	/* 15 kHz, 30 kHz, and a lag that means nothing */
-	static const char *const name[3] = {"66.7 us", "33.3 us", "50 us (control)"};
-	float *re = calloc(3 * n, sizeof(float)), *im = calloc(3 * n, sizeof(float)), e = 0;
+	enum { count = 16380 };
+	float *re = calloc(sets * CP_N, sizeof(float)), *im = calloc(sets * CP_N, sizeof(float)), e = 0;
 	int8_t *x = heap_caps_malloc(2 * count, MALLOC_CAP_SPIRAM);
+	bool ok = re && im && x;
 
-	for (int c = 0; re && im && x && c < captures; c++) {
+	for (int c = 0; ok && c < captures; c++) {
 		struct esp_sdr_rx_burst b;
 		int si = 0, sq = 0;
-		if (esp_sdr_probe_tap(IQ_LANES, ESP_SDR_RATE_16MSPS, count, &b) != 0) break;
+		ok = esp_sdr_probe_tap(IQ_LANES, ESP_SDR_RATE_16MSPS, count, &b) == 0;
+		if (!ok) break;
 		for (int j = 0; j < count; j++) si += esp_sdr_rx_i(b.words[j]), sq += esp_sdr_rx_q(b.words[j]);
 		si /= count; sq /= count;
 		for (int j = 0; j < count; j++) {
@@ -607,8 +609,8 @@ static void cp(int captures)
 		int32_t pw = 0;
 		for (int j = 0; j < 2 * m; j++) pw += x[j] * x[j];
 		e += pw;
-		for (int k = 0; k < 3 * n; k++) {
-			const int8_t *y = x + 2 * (centre[k / n] - span + k % n);
+		for (int k = 0; k < sets * CP_N; k++) {
+			const int8_t *y = x + 2 * (cp_centre[k / CP_N] - CP_SPAN + k % CP_N);
 			int32_t r = 0, i = 0;
 			for (int j = 0; j < 2 * m; j += 2) {
 				r += x[j] * y[j] + x[j + 1] * y[j + 1];
@@ -617,22 +619,90 @@ static void cp(int captures)
 			re[k] += r; im[k] += i;
 		}
 	}
-	if (re && im && x) {
-		P("cp: %lu MHz:", (unsigned long)esp_sdr_get_freq());
-		for (int s = 0; s < 3; s++) {
-			float best = 0, sum = 0;
-			int at = 0;
-			for (int k = 0; k < n; k++) {
-				const float v = hypotf(re[s * n + k], im[s * n + k]) / (e + 1);
-				sum += v;
-				if (v > best) best = v, at = k;
-			}
-			P(" %s: %.2f%% at %.2f us, others %.2f%%;", name[s], (double)(100 * best), (centre[s] - span + at) / 16.0,
-			  (double)(100 * (sum - best) / (n - 1)));
+	for (int s = 0; ok && s < sets; s++) {
+		float sum = 0;
+		peak[s] = 0;
+		for (int k = 0; k < CP_N; k++) {
+			const float v = 100 * hypotf(re[s * CP_N + k], im[s * CP_N + k]) / (e + 1);
+			sum += v;
+			if (v > peak[s]) peak[s] = v, lag[s] = cp_centre[s] - CP_SPAN + k;
 		}
-		P("\n");
+		others[s] = (sum - peak[s]) / (CP_N - 1);
 	}
 	free(re); free(im); free(x);
+	return ok;
+}
+
+bool probe_lte(void)
+{
+	float peak, others;
+	int lag;
+	return cp_measure(20, 1, &peak, &lag, &others) && abs(lag - cp_centre[0]) <= 1 && peak > 2 * others;
+}
+
+static void cp(int captures)
+{
+	static const char *const name[3] = {"66.7 us", "33.3 us", "50 us (control)"};
+	float peak[3], others[3];
+	int lag[3];
+	if (!cp_measure(captures, 3, peak, lag, others)) { P("cp: failed\n"); return; }
+	P("cp: %lu MHz:", (unsigned long)esp_sdr_get_freq());
+	for (int s = 0; s < 3; s++)
+		P(" %s: %.2f%% at %.2f us, others %.2f%%;", name[s], (double)peak[s], lag[s] / 16.0, (double)others[s]);
+	P("\n");
+}
+
+/* Which detector is behind which trigger? Moves one field of a receiver register (libphy's set_rx_sense writes these
+ * thresholds) by @p delta and counts how often each trigger fires within 3 ms, old and new value taking turns. */
+static void thr(uint32_t addr, int lsb, int width, int delta, int tries)
+{
+	volatile uint32_t *const reg = (volatile uint32_t *)addr;
+	if ((addr & 0xffffe003U) != 0x6001c000U || lsb < 0 || width < 1 || width > 12 || lsb + width > 32) {
+		P("thr: 6001c000-6001dffc, field up to 12 bits\n");
+		return;
+	}
+	const uint32_t mask = ((1U << width) - 1U) << lsb, was = *reg, field = (was & mask) >> lsb;
+	const uint32_t now = (was & ~mask) | ((field + (uint32_t)delta) << lsb & mask);
+	int fired[5][2] = {{0}}, stuck = 0;	/* stuck: the new value was still there after the capture */
+	float us_sum[5][2] = {{0}};
+	for (int t = 0; t < 2 * tries; t++)
+		for (uint32_t s = 1; s <= 4; s++) {
+			struct esp_sdr_rx_burst b;
+			uint32_t us, pos;
+			*reg = t & 1 ? now : was;
+			const int rc = esp_sdr_probe_trig(IQ_LANES, s, 0, false, 256, 3000, &b, &us, &pos);
+			if ((t & 1) && (*reg & mask) == (now & mask)) stuck++;
+			*reg = was;
+			if (rc == 0) fired[s][t & 1]++, us_sum[s][t & 1] += (float)us;
+		}
+	P("thr %08lx[%d:%d] %lu>%lu, of %d, held %d/%d (old/new, mean us):", (unsigned long)addr, lsb + width - 1, lsb, (unsigned long)field,
+	  (unsigned long)((now & mask) >> lsb), tries, stuck, 4 * tries);
+	for (int s = 1; s <= 4; s++)
+		P("  T%d %d/%d (%.0f/%.0f)", s, fired[s][0], fired[s][1], (double)(fired[s][0] ? us_sum[s][0] / (float)fired[s][0] : 0),
+		  (double)(fired[s][1] ? us_sum[s][1] / (float)fired[s][1] : 0));
+	P("\n");
+}
+
+/* When do lane 23's 1 us tick and lane 33's pulse come? One line per capture with either: its end (us), the ticks in it,
+ * and the times of the pulses. */
+static void ticks(int captures)
+{
+	for (int c = 0; c < captures && sdr_console_getc() < 0; c++) {
+		struct esp_sdr_rx_burst b;
+		if (esp_sdr_probe_tap(23 | 33 << 6 | 5 << 12, ESP_SDR_RATE_16MSPS, 16380, &b) != 0) return;
+		const int64_t end = esp_timer_get_time();
+		int n = 0, at[8], np = 0;
+		for (int j = 9; j < (int)b.count; j++) {
+			const uint32_t up = b.words[j] & ~b.words[j - 1];
+			n += up >> 5 & 1;
+			if ((up >> 12 & 1) && np < 8) at[np++] = j;
+		}
+		if (!n && !np) continue;
+		P("T %lld %d", (long long)end, n);
+		for (int k = 0; k < np; k++) P(" %lld", (long long)(end - 1024 + at[k] / 16));
+		P("\n");
+	}
+	P("ticks: done\n");
 }
 
 /* An artificial burst: does trigger @p source fire when the gain goes from @p from to @p to 500 us into the wait? */
@@ -888,6 +958,8 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "step") && n == 5) step((uint32_t)atoi(w[1]), atoi(w[2]), atoi(w[3]), atoi(w[4]));
 	else if (!strcmp(w[0], "lanes") && n == 6) lanes(w + 1, atoi(w[5]));
 	else if (!strcmp(w[0], "cp") && n == 2) cp(atoi(w[1]));
+	else if (!strcmp(w[0], "thr") && n == 6) thr(strtoul(w[1], NULL, 16), atoi(w[2]), atoi(w[3]), atoi(w[4]), atoi(w[5]));
+	else if (!strcmp(w[0], "ticks") && n == 2) ticks(atoi(w[1]));
 	else if (!strcmp(w[0], "lag") && n == 3) lag((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "bursts") && n >= 2) bursts(atoi(w[1]), n > 2 ? (float)atof(w[2]) : 10);
 	else if (!strcmp(w[0], "notch") && n == 2) notch(atoi(w[1]));

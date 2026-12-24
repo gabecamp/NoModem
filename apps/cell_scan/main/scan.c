@@ -423,10 +423,28 @@ static void survey(struct point *pt, int total)
 	heap_caps_free(p);
 }
 
+/* The points worth another search, in the same order: an LTE signal there (asked once, per 5 MHz) that no cell with a
+ * known width explains. Weak cells pass the PSS and MIB only some of the time. Their number. */
+static int second_look(struct point *pt, int total, const struct cell *c, int n, int8_t *lte)
+{
+	int left = 0;
+	for (int i = 0; i < total; i++) {
+		const int b = (int)(pt[i].khz / 1000 - SURVEY_LO) / 5;
+		if (pt[i].khz < SURVEY_LO * 1000 || b >= SURVEY_N / 5) continue;
+		if (!lte[b]) lte[b] = tune_khz((SURVEY_LO + 5 * b + 2) * 1000) == 0 && probe_lte() ? 1 : -1;
+		int j = 0;
+		while (j < n && labs(c[j].khz - pt[i].khz) >= c[j].nprb * 100) j++;	/* half its width */
+		if (lte[b] > 0 && j == n) pt[left++] = pt[i];
+	}
+	return left;
+}
+
 int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *out, int max)
 {
 	const int64_t t = esp_timer_get_time();
-	int n = 0, points = 0, unreachable = 0, uncaptured = 0;
+	enum { passes = 2 };	/* a third and fourth look found nothing in two full scans */
+	int n = 0, points = 0, searched = 0, unreachable = 0, uncaptured = 0;
+	int8_t lte[SURVEY_N / 5] = {0};
 	bool stopped = false;
 	int total = 0;
 	for (int r = 0; r < nranges; r++) total += (ranges[r][1] - ranges[r][0]) / 100 + 1;
@@ -445,45 +463,53 @@ int scan_run(const int32_t (*ranges)[2], int nranges, int shifts, struct cell *o
 		for (int32_t khz = ranges[r][0]; khz <= ranges[r][1]; khz += 100, i++) pt[i] = (struct point){0, khz, i};
 	}
 	if (total > 10) survey(pt, total);
-	for (; points < total; points++) {
-		const int32_t khz = pt[points].khz;
-		if ((stopped = scan_stop(khz, n, max))) break;
-		ui_progress(khz, points, total);
-		if (tune_khz(khz) != 0) {
-			unreachable++;
-			continue;
+	for (int pass = 0; pass < passes && !stopped; pass++) {
+		if (pass) {
+			if (pass == 1 && points <= 10) break;	/* a short scan is a single look */
+			total = second_look(pt, total, out, n, lte);
+			if (!total) break;
+			P("scan: look %d: %d points with an LTE signal and no cell yet\n", pass + 1, total);
 		}
-		struct cell found[6];
-		const int k = pss_round(shifts, found, 6);
-		if (k < 0) uncaptured++; /* the radio gave no burst: this point was not searched */
-		for (int i = 0; i < k && n < max; i++) {
-			/* A cell far off the LO shows at two raster points: the one nearer its offset 0 stays. */
-			int j = 0;
-			while (j < n && !(out[j].pci == found[i].pci && labs(out[j].khz - khz) <= 300)) j++;
-			if (j < n && fabsf(out[j].cfo_hz) <= fabsf(found[i].cfo_hz)) continue;
-			found[i].khz = khz;
-			found[i].band = scan_band(khz);
-			if (!real_cell(&found[i])) continue; /* an image of a cell 16, 32 or 48 MHz away */
-			details(&found[i]);
-			if (found[i].weak && !found[i].nprb) continue; /* not confirmed by a MIB */
-			const bool again = j < n;
-			out[j] = found[i];
-			ui_cell(&out[j]);
-			P("scan: cell at %ld.%ld MHz PCI %d%s\n", (long)(khz / 1000), (long)(khz % 1000 / 100),
-			  found[i].pci, found[i].nprb ? "" : " (no MIB)");
-			if (found[i].xtal_ok && labs(found[i].ppb) <= SCAN_XTAL_MAX_PPB && shifts > 3) { /* the crystal is known now: a narrower search */
-				(void)esp_sdr_set_freq_corr_ppb(found[i].ppb);
-				shifts = 3;
-				P("scan: crystal %ld ppb from this cell; offset search now +-15 kHz\n", (long)found[i].ppb);
+		for (points = 0; points < total; points++, searched++) {
+			const int32_t khz = pt[points].khz;
+			if ((stopped = scan_stop(khz, n, max))) break;
+			ui_progress(khz, points, total);
+			if (tune_khz(khz) != 0) {
+				unreachable++;
+				continue;
 			}
-			n += !again;
+			struct cell found[6];
+			const int k = pss_round(shifts, found, 6);
+			if (k < 0) uncaptured++; /* the radio gave no burst: this point was not searched */
+			for (int i = 0; i < k && n < max; i++) {
+				/* A cell far off the LO shows at two raster points: the one nearer its offset 0 stays. */
+				int j = 0;
+				while (j < n && !(out[j].pci == found[i].pci && labs(out[j].khz - khz) <= 300)) j++;
+				if (j < n && out[j].nprb && fabsf(out[j].cfo_hz) <= fabsf(found[i].cfo_hz)) continue;
+				found[i].khz = khz;
+				found[i].band = scan_band(khz);
+				if (!real_cell(&found[i])) continue; /* an image of a cell 16, 32 or 48 MHz away */
+				details(&found[i]);
+				if (found[i].weak && !found[i].nprb) continue; /* not confirmed by a MIB */
+				const bool again = j < n;
+				out[j] = found[i];
+				ui_cell(&out[j]);
+				P("scan: cell at %ld.%ld MHz PCI %d%s\n", (long)(khz / 1000), (long)(khz % 1000 / 100),
+				  found[i].pci, found[i].nprb ? "" : " (no MIB)");
+				if (found[i].xtal_ok && labs(found[i].ppb) <= SCAN_XTAL_MAX_PPB && shifts > 3) { /* the crystal is known now: a narrower search */
+					(void)esp_sdr_set_freq_corr_ppb(found[i].ppb);
+					shifts = 3;
+					P("scan: crystal %ld ppb from this cell; offset search now +-15 kHz\n", (long)found[i].ppb);
+				}
+				n += !again;
+			}
+			if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 		}
-		if (points % 100 == 99) P("scan: %ld.%ld MHz, %d cells\n", (long)(khz / 1000), (long)(khz % 1000 / 100), n);
 	}
 	heap_caps_free(pt);
 	if (n >= max) ui_error("cell table full (%d cells)", max);
 	qsort(out, (size_t)n, sizeof(*out), by_khz);
-	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", points, unreachable, n,
+	P("scan: %d points (%d not tunable), %d cells, %.0f s\n", searched, unreachable, n,
 	  (double)(esp_timer_get_time() - t) / 1e6);
 	if (uncaptured) {
 		P("scan: %d points not searched: the radio returned no capture there\n", uncaptured);
