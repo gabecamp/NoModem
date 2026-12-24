@@ -683,6 +683,100 @@ static void thr(uint32_t addr, int lsb, int width, int delta, int tries)
 	P("\n");
 }
 
+/* Strongest 8 us in the first 48 us of a capture, dB over the floor of the gain it was taken at (lane 5 is the fourth byte:
+ * its low five bits are the live gain index / 4). */
+static float hit_score(const struct esp_sdr_rx_burst *b, const float *floor)
+{
+	float best = -99;
+	for (int s = 0; s < 6; s++) {
+		float si = 0, sq = 0, p = 0;
+		uint32_t top = 0;	/* highest gain in the slice, so the floor is never set too low */
+		for (int j = s * 128; j < s * 128 + 128; j++) {
+			const float x = esp_sdr_rx_i(b->words[j]), y = esp_sdr_rx_q(b->words[j]);
+			const uint32_t k = b->words[j] >> 24 & 31;
+			if (k > top) top = k;
+			si += x; sq += y; p += x * x + y * y;
+		}
+		p = p / 128 - (si * si + sq * sq) / (128 * 128);
+		if (top > 20) top = 20;
+		const float db = 10 * log10f((p > .1f ? p : .1f) / floor[top]);
+		if (db > best) best = db;
+	}
+	return best;
+}
+
+/* Do the extra triggers at a lower 0x6001c014 threshold hold signals? Automatic gain; old value, new value and a capture at a
+ * random moment take turns. Counts hits by the strength of the signal in them. */
+static void hits(int delta, int tries)
+{
+	volatile uint32_t *const reg = (volatile uint32_t *)0x6001c014U;
+	const uint32_t cfg = (IQ_LANES & 0x3ffffU) | 5U << 18, was = *reg;
+	const uint32_t now = (was & 0x007fffffU) | ((was >> 23) + (uint32_t)delta) << 23;
+	static const char *const name[3] = {"old", "new", "random"};
+	static const float edge[4] = {2, 4, 7, 12};
+	int hist[5][3][5] = {{{0}}}, miss[5][3] = {{0}};
+	float floor[21];
+	struct esp_sdr_rx_burst b;
+
+	for (int k = 0; k <= 20; k++) {	/* highest gain of each step of 4, so the floor is never set too low */
+		const int g = 4 * k + 3 > 82 ? 82 : 4 * k + 3;
+		if (esp_sdr_rx_set_gain(g) != 0) return;
+		floor[k] = quiet_power();
+	}
+	esp_sdr_rx_set_gain(-1);
+	P("hits: floor by gain step, dB:");
+	for (int k = 0; k <= 20; k++) P(" %.0f", (double)(10 * log10f(floor[k])));
+	P("\n");
+	for (int t = 0; t < tries && sdr_console_getc() < 0; t++)
+		for (uint32_t s = 1; s <= 4; s++)
+			for (int m = 0; m < 3; m++) {
+				uint32_t us, pos;
+				if (m == 1) *reg = now;
+				const int rc = m == 2 ? esp_sdr_probe_tap(cfg, ESP_SDR_RATE_16MSPS, 1024, &b)
+						      : esp_sdr_probe_trig(cfg, s, 0, false, 1024, 3000, &b, &us, &pos);
+				*reg = was;
+				if (rc != 0) { miss[s][m]++; continue; }
+				const float db = hit_score(&b, floor);
+				int h = 0;
+				while (h < 4 && db >= edge[h]) h++;
+				hist[s][m][h]++;
+			}
+	for (int s = 1; s <= 4; s++)
+		for (int m = 0; m < 3; m++)
+			P("hits T%d %-6s of %d: silent %d | <2 dB %d, <4 %d, <7 %d, <12 %d, more %d\n", s, name[m], tries, miss[s][m], hist[s][m][0],
+			  hist[s][m][1], hist[s][m][2], hist[s][m][3], hist[s][m][4]);
+}
+
+/* Is lane 23's tick only one 80 MHz cycle wide? Then 16 MS/s sees it in 1 capture of 5, 40 MS/s in 1 of 2 and 80 MS/s always. */
+static void tickrate(int captures)
+{
+	static const enum esp_sdr_rate rate[3] = {ESP_SDR_RATE_16MSPS, ESP_SDR_RATE_40MSPS, ESP_SDR_RATE_80MSPS};
+	static const int msps[3] = {16, 40, 80};
+	for (int r = 0; r < 3; r++) {
+		int with[2] = {0}, rises[2] = {0}, high[2] = {0}, both = 0, gap_min = 1 << 30, gap_max = 0;
+		for (int c = 0; c < captures; c++) {
+			struct esp_sdr_rx_burst b;
+			int n[2] = {0}, last = -1;
+			if (esp_sdr_probe_tap(23 | 33 << 6 | 5 << 12, rate[r], 16380, &b) != 0) { P("tickrate: failed\n"); return; }
+			for (int j = 65; j < (int)b.count; j++) {
+				const uint32_t v = b.words[j], up = v & ~b.words[j - 1];
+				high[0] += v >> 5 & 1; high[1] += v >> 12 & 1;
+				n[1] += up >> 12 & 1;
+				if (!(up >> 5 & 1)) continue;
+				n[0]++;
+				if (last >= 0 && j - last < gap_min) gap_min = j - last;
+				if (last >= 0 && j - last > gap_max) gap_max = j - last;
+				last = j;
+			}
+			for (int i = 0; i < 2; i++) with[i] += n[i] > 0, rises[i] += n[i];
+			both += n[0] && n[1];
+		}
+		P("tickrate %d MS/s, %d captures of %d us: tick in %d (width %.2f samples, every %d-%d), pulse in %d (width %.2f), both in %d\n",
+		  msps[r], captures, 16380 / msps[r], with[0], (double)high[0] / (rises[0] ? rises[0] : 1), rises[0] ? gap_min : 0, gap_max, with[1],
+		  (double)high[1] / (rises[1] ? rises[1] : 1), both);
+	}
+}
+
 /* When do lane 23's 1 us tick and lane 33's pulse come? One line per capture with either: its end (us), the ticks in it,
  * and the times of the pulses. */
 static void ticks(int captures)
@@ -959,6 +1053,8 @@ bool probe_cmd(char **w, int n)
 	else if (!strcmp(w[0], "lanes") && n == 6) lanes(w + 1, atoi(w[5]));
 	else if (!strcmp(w[0], "cp") && n == 2) cp(atoi(w[1]));
 	else if (!strcmp(w[0], "thr") && n == 6) thr(strtoul(w[1], NULL, 16), atoi(w[2]), atoi(w[3]), atoi(w[4]), atoi(w[5]));
+	else if (!strcmp(w[0], "hits") && n == 3) hits(atoi(w[1]), atoi(w[2]));
+	else if (!strcmp(w[0], "tickrate") && n == 2) tickrate(atoi(w[1]));
 	else if (!strcmp(w[0], "ticks") && n == 2) ticks(atoi(w[1]));
 	else if (!strcmp(w[0], "lag") && n == 3) lag((uint32_t)atoi(w[1]), atoi(w[2]));
 	else if (!strcmp(w[0], "bursts") && n >= 2) bursts(atoi(w[1]), n > 2 ? (float)atof(w[2]) : 10);
